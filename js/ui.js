@@ -34,12 +34,17 @@ function rfqFormHtml({ isIdb, kind, idx, book, rfqSide, fixedBid, fixedBidSize, 
     ? `<span class="fixedpx">${fmt(fixedAsk)}<small>x${fixedAskSize}</small></span>`
     : `<input type="number" step="${step}" class="rfq-ask-px" placeholder="Ask" ${dis}>`;
   const volLabel = rfqSide === 'both' ? `Mkt for ${volume}` : rfqSide === 'bid' ? `Bid for ${volume}` : `Offer for ${volume}`;
-  const mw = kind != null ? maxUserWidth(kind, idx, volume) : null;
+  // the scripted engine's width cap depends only on the tick; the deprecated engine's on the instrument and size
+  const mw = kind != null ? (isScripted() ? scriptedMaxWidth() : maxUserWidth(kind, idx, volume)) : null;
   const maxW = mw != null ? `<small class="rfq-max">max ${mw >= 1 ? mw : fmt(mw)} wide</small>` : '';
+  // scripted sessions let the user choose each side's size (it starts at what was asked for)
+  const sizes = isScripted() && !isIdb
+    ? `<div class="rfq-row rfq-sizes"><input type="number" step="1" min="1" class="rfq-bid-sz" value="${volume}" title="Bid size" ${dis}><span class="dash">x</span><input type="number" step="1" min="1" class="rfq-ask-sz" value="${volume}" title="Offer size" ${dis}></div>`
+    : '';
   return `
     <div class="rfqbox">
       <div class="rfq-vol">${volLabel} ${maxW}</div>
-      <div class="rfq-row">${bidPx}<span class="dash">-</span>${askPx}</div>
+      <div class="rfq-row">${bidPx}<span class="dash">-</span>${askPx}</div>${sizes}
       <button ${action} ${dis}>Confirm</button>
       <div class="rfq-err"></div>
     </div>`;
@@ -194,7 +199,8 @@ function renderCellDom(kind, idx, book) {
   const priceChanged = singlePrice && cell.status === 'live' && cell._domStatus === 'live' &&
     (el.dataset.lastBid !== String(cell.bid) || el.dataset.lastAsk !== String(cell.ask));
   cell._domStatus = cell.status;
-  const html = (kind === 'stock' ? `<div class="ih">${delta1Name()}</div>` : '') + cellHtml(kind, idx, book, cell);
+  // (the future has the options' multiplier, so no label; a stock's says it trades in shares)
+  const html = (kind === 'stock' ? `<div class="ih">${delta1Name()}${isFutureMode() && isScripted() ? '' : ` <small class="mult">×${delta1Multiplier()}</small>`}</div>` : '') + cellHtml(kind, idx, book, cell);
   // nothing changed on screen: leave the DOM alone (keeps animations running and typing undisturbed)
   const key = html.replace(/ roll-(?:dn|up)/g, '');
   if (key === el._htmlKey && !cell._anim.bid && !cell._anim.ask) return;
@@ -249,11 +255,13 @@ function buildSkeleton() {
   sb._sig = null;
   sb._htmlKey = null;
 
+  const psBw = !future && mainOptionKinds().includes('ps'); // a scripted stock session can switch them off
   const cols = future
     ? { callSpread: 1, call: 2, strike: 3, put: 4, putSpread: 5, straddle: 6 }
-    : { ps: 1, callSpread: 2, call: 3, strike: 4, put: 5, putSpread: 6, bw: 7 };
+    : psBw ? { ps: 1, callSpread: 2, call: 3, strike: 4, put: 5, putSpread: 6, bw: 7 }
+      : { callSpread: 1, call: 2, strike: 3, put: 4, putSpread: 5 };
   // the books need width (they're ladders), so the strike column and the spread gutters stay slim
-  const tmpl = future ? '0.7fr 1fr 0.45fr 1fr 0.7fr 1fr' : '1fr 0.7fr 1fr 0.5fr 1fr 0.7fr 1fr';
+  const tmpl = future ? '0.7fr 1fr 0.45fr 1fr 0.7fr 1fr' : psBw ? '1fr 0.7fr 1fr 0.5fr 1fr 0.7fr 1fr' : '0.7fr 1fr 0.45fr 1fr 0.7fr';
   const mainRow = document.getElementById('mainRow');
   const colHeaders = document.getElementById('colHeaders');
   mainRow.style.gridTemplateColumns = tmpl;
@@ -262,7 +270,7 @@ function buildSkeleton() {
 
   let main = '';
   const mk = (kind, i, extraCls, rowStyle) => `<div class="cell ${extraCls || ''}" id="cell-${kind}-${i}" style="grid-column:${cols[kind]}; ${rowStyle || `grid-row:${i + 1};`}"></div>`;
-  (future ? ['call', 'put', 'straddle'] : ['ps', 'call', 'put', 'bw']).forEach(kind => {
+  mainOptionKinds().forEach(kind => {
     for (let i = 0; i < N; i++) main += mk(kind, i);
   });
   for (let i = 0; i < N - 1; i++) {
@@ -278,8 +286,9 @@ function buildSkeleton() {
   mainRow.innerHTML = main;
 
   const hdr = future
-    ? ['', 'Calls', 'Strikes', 'Puts', '', 'Straddles']
-    : ['P + S', '', 'Calls', 'Strikes', 'Puts', '', 'B/W'];
+    ? ['', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', '', 'Straddles']
+    : psBw ? ['P + S', '', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', '', 'B/W']
+      : ['', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', ''];
   colHeaders.innerHTML = hdr.map((h, i) => `<div style="grid-column:${i + 1}">${h}</div>`).join('');
 
   document.getElementById('spreadBookRow').innerHTML = `
@@ -311,7 +320,7 @@ function renderAll() {
     kinds.forEach(kind => renderCellDom(kind, i, false));
     const d = document.getElementById(`callDelta-${i}`), v = document.getElementById(`strikeVega-${i}`);
     if (d || v) {
-      const g = BS.greeks(currentSpot(), APP.market.strikes[i], APP.market.T, mktR(), mktQ(), currentVol(), 'call');
+      const g = BS.greeks(optionSpot(), APP.market.strikes[i], APP.market.T, mktR(), mktQ(), volFor(APP.market.strikes[i]), 'call');
       if (d) d.textContent = 'Call Δ ' + fmt(g.delta * 100);       // per contract, in shares (the position panel's units)
       if (v) v.textContent = 'Vega ' + fmt(g.vega * 100);          // per contract, per vol point
     }
@@ -371,6 +380,7 @@ function renderStatusBanner() {
   const el = document.getElementById('statusBanner');
   if (!el) return;
   if (APP.session.status === 'ended') el.textContent = 'Session complete.';
+  else if (APP.session.status === 'running' && isScripted()) el.textContent = ''; // the prompt bar says what to do
   else if (APP.session.status === 'running') {
     el.textContent = APP.session.boardFrozen ? 'IDB request in progress — board trading frozen.'
       : (APP.session.phase === 'setup' ? `Setting up: ${setupLeft()} to make — clock paused`
@@ -415,25 +425,27 @@ function renderClock() {
   if (!el) return;
   const bar = document.getElementById('clockBar');
   const nextBtn = document.getElementById('nextStepBtn');
-  const stepMode = APP.config.mode === 'steps';
+  const stepMode = isStepMode();
   if (nextBtn) nextBtn.classList.toggle('hidden', !stepMode);
   if (stepMode) {
-    const total = APP.config.steps, n = APP.session.step;
+    const total = isScripted() ? totalSteps() : APP.config.steps, n = APP.session.step;
     const setup = APP.session.phase === 'setup';
     el.textContent = setup ? 'Set-up' : `Step ${n} / ${total}`;
     if (bar) bar.style.width = `${setup ? 0 : 100 * n / total}%`;
     if (nextBtn) {
-      const waiting = !running() || setup || !!APP.session.rfqActive || APP.session.boardFrozen;
+      const waiting = !running() || setup || !!APP.session.rfqActive || APP.session.boardFrozen || (isScripted() && scriptedNextBlocked());
       nextBtn.disabled = waiting;
       nextBtn.textContent = n >= total ? 'Finish' : 'Next step ▶';
-      nextBtn.title = setup ? 'Make the board first' : (APP.session.rfqActive ? 'Make the market you were asked for first' : 'Bring in the next event (space)');
+      nextBtn.title = setup ? 'Make the board first' : (APP.session.rfqActive ? 'Make the market you were asked for first'
+        : (isScripted() && APP.script.busy ? 'Finish what this step is asking first' : 'Bring in the next step (space)'));
     }
     return;
   }
-  const total = APP.market.lenSec;
-  const rem = Math.max(0, total - APP.session.elapsedSec);
+  // a timed scripted session runs on its own clock (the story moves by steps, not seconds)
+  const total = isScripted() ? scriptedSessionSec() : APP.market.lenSec;
+  const rem = Math.max(0, total - (isScripted() ? scriptedClockSec() : APP.session.elapsedSec));
   const mm = Math.floor(rem / 60), ss = Math.floor(rem % 60);
-  el.textContent = `${mm}:${ss.toString().padStart(2, '0')}`;
+  el.textContent = `${mm}:${ss.toString().padStart(2, '0')}` + (isScripted() ? ` · step ${APP.session.step} / ${totalSteps()}` : '');
   if (bar) bar.style.width = `${100 * (1 - rem / total)}%`;
 }
 
@@ -448,7 +460,7 @@ function renderIDBPanel() {
       APP.idb._domStatus = active.status;
       if (active.status === 'awaiting_market') {
         box.innerHTML = `
-          <div class="idb-request">RFQ from IDB: make a market in <b>${describeInstrument(active.kind, active.idx)}</b></div>
+          <div class="idb-request">${active.scripted ? `Broker: "Where are you in the <b>${describeInstrument(active.kind, active.idx)}</b>, ${active.rfqVolume} up?"` : `RFQ from IDB: make a market in <b>${describeInstrument(active.kind, active.idx)}</b>`}</div>
           ${rfqFormHtml({
             isIdb: true, kind: active.kind, idx: active.idx, rfqSide: active.rfqSide,
             fixedBid: active.fixedBid, fixedBidSize: active.fixedBidSize,
@@ -483,7 +495,7 @@ function renderFlow() {
   if (!el) return;
   // Step by step this is the Trading History: every completed step (newest first, tagged #1, #2 ...) and
   // everything you did between steps (tagged You). Timed sessions keep the plain Flow log.
-  const steps = APP.config.mode === 'steps';
+  const steps = isStepMode();
   const title = document.querySelector('#flowSection h2');
   if (title) title.textContent = steps ? 'Trading History' : 'Flow';
   const html = APP.history.slice(0, steps ? 300 : 80).map(h => {
@@ -605,8 +617,9 @@ function ticketConfirm() {
   const errEl = document.getElementById('tkErr');
   const size = parseInt(document.getElementById('tkSize').value, 10);
   let res;
-  if (t.mode === 'take') res = executeUserTake(t.kind, t.idx, t.book, t.side, size);
-  else res = placeUserOrder(t.kind, t.idx, t.book, t.side, parseFloat(document.getElementById('tkPx').value), size);
+  // the scripted engine's actions (the deprecated engine used executeUserTake / placeUserOrder)
+  if (t.mode === 'take') res = scriptedTake(t.kind, t.idx, t.book, t.side, size);
+  else res = scriptedPlaceOrder(t.kind, t.idx, t.book, t.side, parseFloat(document.getElementById('tkPx').value), size);
   if (res.error) { errEl.textContent = res.error; return; }
   if (t.mode === 'place') { // the quote went in: empty the box it came from
     document.querySelectorAll('.px-in').forEach(inp => {
@@ -672,11 +685,19 @@ function renderPositionPanel() {
   const ctx = canvas.getContext('2d');
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
+  if (isScripted() && APP.script.hideChart) { // flattening a mistake: work it out from the trades, not the picture
+    ctx.font = '13px sans-serif'; ctx.fillStyle = '#888'; ctx.textAlign = 'center';
+    ctx.fillText('Hidden until you\'re flat', W / 2, H / 2);
+    ctx.textAlign = 'left';
+    document.getElementById('greeksRow').innerHTML = '';
+    return;
+  }
 
   // centred on the strikes, reaching only a little (10) beyond the outermost ones either side
   const spot = currentSpot();
   const strikes = APP.market.strikes;
-  const margin = Math.max(10, 2 * APP.market.incr);
+  // (scripted strikes can be as close as 1 apart: there, two strike-widths so the labels stay legible)
+  const margin = isScripted() ? 2 * APP.market.incr : Math.max(10, 2 * APP.market.incr);
   const lo = Math.min(...strikes) - margin, hi = Math.max(...strikes) + margin;
   const N = 120;
   const has = hasPosition();
@@ -760,15 +781,21 @@ function bindEvents() {
       if (t) {
         const bookSide = t.mode === 'own' ? t.side : (t.side === 'buy' ? 'ask' : 'bid');
         closeTicket();
-        pullUserMarkets(t.kind, t.idx, t.book, bookSide, t.px);
+        scriptedPull(t.kind, t.idx, t.book, bookSide, t.px); // deprecated engine: pullUserMarkets
       }
-    } else if (action === 'take') {
+    } else if (action === 'take') { // the single-price view's Yours / Mine: the size ticket, as in the book view
       const { kind, idx, book, side } = target.dataset;
-      handleTake(kind, parseInt(idx, 10), book === '1', side);
+      onTakeBtn({ dataset: { kind, idx, book, side: side === 'sell' ? 'bid' : 'ask' }, getBoundingClientRect: () => target.getBoundingClientRect() });
     } else if (action === 'pull') {
       const { kind, idx, book } = target.dataset;
-      handlePull(kind, parseInt(idx, 10), book === '1');
-    } else if (action === 'submit-market') {
+      scriptedHandlePull(kind, parseInt(idx, 10), book === '1'); // deprecated engine: handlePull
+    } else if (action === 'submit-market' && isScripted()) {
+      const { kind, idx, book } = target.dataset;
+      const box = target.closest('.rfqbox');
+      const num = (cls) => { const el = box.querySelector(cls); return el ? parseFloat(el.value) : NaN; };
+      const res = scriptedSubmitMarket(kind, parseInt(idx, 10), book === '1', num('.rfq-bid-px'), num('.rfq-ask-px'), num('.rfq-bid-sz'), num('.rfq-ask-sz'));
+      if (res.error) box.querySelector('.rfq-err').textContent = res.error;
+    } else if (action === 'submit-market') { // DEPRECATED engine's request box
       const { kind, idx, book } = target.dataset;
       const cell = getCell(kind, parseInt(idx, 10), book === '1');
       const box = target.closest('.rfqbox');
@@ -789,14 +816,15 @@ function bindEvents() {
       const ask = askInput ? parseFloat(askInput.value) : active.fixedAsk;
       const bidSize = bidInput ? active.rfqVolume : active.fixedBidSize;
       const askSize = askInput ? active.rfqVolume : active.fixedAskSize;
-      const res = submitMarket(active.kind, active.idx, false, bid, ask, bidSize, askSize, true);
+      const res = isScripted() ? scriptedSubmitIdb(bid, ask) // idb.js
+        : submitMarket(active.kind, active.idx, false, bid, ask, bidSize, askSize, true);
       if (res.error) box.querySelector('.rfq-err').textContent = res.error;
     }
   });
-  document.getElementById('nextStepBtn').addEventListener('click', () => advanceStep());
+  document.getElementById('nextStepBtn').addEventListener('click', () => scriptedAdvanceStep()); // deprecated engine: advanceStep
   document.addEventListener('keydown', (e) => {
     const typing = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'BUTTON');
-    if (e.key === ' ' && !typing && APP.ui.screen === 'session' && APP.config.mode === 'steps') { e.preventDefault(); advanceStep(); return; }
+    if (e.key === ' ' && !typing && APP.ui.screen === 'session' && isStepMode()) { e.preventDefault(); scriptedAdvanceStep(); return; }
     if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('px-in')) { onQuoteEnter(e.target); return; }
     if (!APP.ui.ticket) return;
     if (e.key === 'Escape') closeTicket();

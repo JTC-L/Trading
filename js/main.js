@@ -2,6 +2,16 @@
 
 function setConfigDisabled(disabled) {
   document.querySelectorAll('.cfg-input').forEach(el => { el.disabled = disabled; });
+  syncPsBwToggle(disabled);
+}
+
+// P+S and B/W only exist with a stock: with a future there's no r/c, so they aren't tradeable (the box is greyed).
+function syncPsBwToggle(locked) {
+  const box = document.getElementById('cfgPsBwOn');
+  if (!box) return;
+  const future = APP.config.delta1 === 'future';
+  box.disabled = !!locked || future;
+  document.getElementById('cfgPsBwLabel').classList.toggle('cfg-off', future);
 }
 
 function bindConfigPanel() {
@@ -32,7 +42,7 @@ function bindConfigPanel() {
   };
   document.querySelectorAll('input[name="simDelta1"]').forEach(r => {
     r.checked = (r.value === APP.config.delta1);
-    r.addEventListener('change', (e) => { if (e.target.checked) { APP.config.delta1 = e.target.value; syncFixedLabel(); } });
+    r.addEventListener('change', (e) => { if (e.target.checked) { APP.config.delta1 = e.target.value; syncFixedLabel(); syncPsBwToggle(); } });
   });
   syncFixedLabel();
 
@@ -67,6 +77,21 @@ function bindConfigPanel() {
   });
   syncModeRows();
 
+  document.querySelectorAll('input[name="sessionType"]').forEach(r => {
+    r.checked = (r.value === APP.config.sessionType);
+    r.addEventListener('change', (e) => { if (e.target.checked) APP.config.sessionType = e.target.value; });
+  });
+
+  $('cfgSessionCode').value = APP.config.sessionCode;
+  $('cfgSessionCode').addEventListener('input', (e) => {
+    APP.config.sessionCode = e.target.value;
+    $('cfgSessionCodeErr').textContent = ''; // any name works (seed.js)
+  });
+
+  $('cfgPsBwOn').checked = APP.config.psBwOn;
+  $('cfgPsBwOn').addEventListener('change', (e) => { APP.config.psBwOn = e.target.checked; });
+  syncPsBwToggle();
+
   $('cfgBookView').checked = APP.config.bookView;
   $('cfgBookView').addEventListener('change', (e) => { APP.config.bookView = e.target.checked; });
 
@@ -90,11 +115,13 @@ function bindConfigPanel() {
   });
   syncTypesRow();
 
+  // the scripted engine's pace is in steps a minute: half the slider's number (1.0 -> 0.5 steps a minute)
+  const paceLabel = () => `${(APP.config.tradesPerMinute / 2).toFixed(2)} steps/min`;
   $('cfgTradePace').value = APP.config.tradesPerMinute;
-  $('cfgTradePaceLabel').textContent = `${APP.config.tradesPerMinute.toFixed(1)}/min`;
+  $('cfgTradePaceLabel').textContent = paceLabel();
   $('cfgTradePace').addEventListener('input', (e) => {
     APP.config.tradesPerMinute = parseFloat(e.target.value);
-    $('cfgTradePaceLabel').textContent = `${APP.config.tradesPerMinute.toFixed(1)}/min`;
+    $('cfgTradePaceLabel').textContent = paceLabel();
   });
 
   $('cfgSimLength').value = APP.config.simLengthMin;
@@ -116,15 +143,20 @@ function bindConfigPanel() {
   $('simBackBtn').addEventListener('click', () => showScreen('home'));
   $('drillBackBtn').addEventListener('click', () => showScreen('home'));
 
+  // Sessions run on the scripted engine (scripted.js); startSession is the deprecated random-flow engine.
   $('confirmStartBtn').addEventListener('click', () => beginCountdownThenStart(() => {
-    startSession();
+    startScriptedSession();
     renderConfigSummary();
     showScreen('session');
   }));
-  $('restartBtn').addEventListener('click', () => { startSession(); renderConfigSummary(); });
+  // Restart / Replay: the same session again (same code); New session: a fresh one
+  $('restartBtn').addEventListener('click', () => { startScriptedSession(APP.script.seed); renderConfigSummary(); });
+  $('newSessionBtn').addEventListener('click', () => { startScriptedSession(newSessionSeed()); renderConfigSummary(); });
   $('resetConfigBtn').addEventListener('click', () => { stopSession(); setConfigDisabled(false); showScreen('simConfig'); });
 
-  $('simRetryBtn').addEventListener('click', () => { startSession(); renderConfigSummary(); showScreen('session'); });
+  $('simReportBtn').addEventListener('click', () => downloadFeedbackReport()); // report.js
+  $('simRetryBtn').addEventListener('click', () => { startScriptedSession(APP.script.seed); renderConfigSummary(); showScreen('session'); });
+  $('simNewBtn').addEventListener('click', () => { startScriptedSession(newSessionSeed()); renderConfigSummary(); showScreen('session'); });
   $('simReconfigBtn').addEventListener('click', () => { stopSession(); setConfigDisabled(false); showScreen('simConfig'); });
   $('simHomeBtn').addEventListener('click', () => { stopSession(); setConfigDisabled(false); showScreen('home'); });
 

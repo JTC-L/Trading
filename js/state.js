@@ -32,9 +32,11 @@ APP.util = {
   randInt(min, max) { return Math.floor(APP.util.rand(min, max + 1)); },
   choice(arr) { return arr[Math.floor(Math.random() * arr.length)]; },
   clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); },
-  uid() { return Math.random().toString(36).slice(2, 10); },
+  uid() { APP.util._uid = (APP.util._uid || 0) + 1; return 'u' + APP.util._uid.toString(36); },
 };
 
+// The defaults (answers of 2026-12-01): future, 5 strikes, 0.01 tick, edge mode, step by step, fixed future, 40 steps,
+// every instrument on, no starting position.
 APP.config = {
   spreadsOn: true,
   spreadBookOn: true,
@@ -42,14 +44,17 @@ APP.config = {
   idbOn: true,
   tradesPerMinute: 1,     // 0.5 - 4.0, step 0.1 — how often live quotes/RFQs come up
   simLengthMin: 10,
-  mode: 'timed',          // 'timed' (events arrive on a clock) | 'steps' (you press Next to walk through them)
+  mode: 'steps',          // 'timed' (events arrive on a clock) | 'steps' (you press Next to walk through them)
   steps: 40,              // 10 - 100 — how many steps a step-by-step session lasts
-  tick: 0.05,             // 0.01 | 0.05 | 0.10 — price increment; smaller ticks mean tighter markets
+  tick: 0.01,             // 0.01 | 0.05 | 0.10 — price increment; smaller ticks mean tighter markets
   showPosition: true,
   startWithPosition: false,
   delta1: 'future',       // 'future' | 'stock' — the delta-1 instrument
-  numStrikes: 2,          // 1 - 5
+  numStrikes: 5,          // 1 - 5
   bookView: false,        // order-book view (top 2 levels) on the main board vs. single top-of-book price
+  sessionCode: '',        // a scripted session's code to replay (blank: a new session)
+  psBwOn: true,           // a scripted stock session: P+S and B/W on the board (never with a future: no r/c)
+  sessionType: 'edge',    // 'arb' (every fill hedgeable at a profit) | 'edge' (enough edge for the risk) — scripted engine
 };
 
 // seconds between ambient events, derived from the trades/minute config
@@ -96,8 +101,11 @@ APP.market = {
 
 function isFutureMode() { return APP.market.delta1 === 'future'; }
 function delta1Name() { return isFutureMode() ? 'Future' : 'Stock'; }
-// A future is a contract of 100, like an option (so it's traded in contracts); a stock has no multiplier (it's traded in shares).
-function delta1Multiplier() { return isFutureMode() ? 100 : 1; }
+// A future is a contract (usually of 100, like an option; a scripted session sometimes makes it 500 or 1,000 so
+// the hedge ratio isn't obvious); a stock has no multiplier (it's traded in shares).
+function delta1Multiplier() { return isFutureMode() ? (APP.market.futMult || 100) : 1; }
+// Options are always contracts of 100.
+const OPTION_MULTIPLIER = 100;
 
 APP.session = {
   status: 'idle', // idle | running | ended
@@ -112,7 +120,11 @@ APP.session = {
   lastActivity: 0,
   step: 0,          // step mode: events delivered so far (the user's own trades don't count)
   stepQueue: [],    // step mode: follow-on orders that customers have decided to put up
+  engine: 'scripted', // 'scripted' (scripted.js) | 'legacy' (the deprecated random-flow engine in simulation.js)
+  stepMode: true,   // step by step (Next step) rather than on a clock — set when a session starts
 };
+function isStepMode() { return !!APP.session.stepMode; }
+function isScripted() { return APP.session.engine === 'scripted'; }
 
 // instrument "slots" on the board. Each slot has a cell: a small order book plus status.
 //   bids / asks: live levels, best first — {px, size (other participants), user (the user's own size)}

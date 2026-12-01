@@ -1,6 +1,11 @@
 // Event engine: order-book cells, customer flow (new markets, improvements, trades), one-at-a-time
 // RFQs (board and IDB), and the user's own orders.
 //
+// DEPRECATED (random-flow engine): sessions now run on the scripted engine in scripted.js, which reuses this
+// file's order-book helpers (getCell, syncCell, insertLevel, customerTrade, logFlow...). The random customer
+// flow, the RFQ scheduling and the step/clock loops below are kept for reference but no longer called:
+// startSession, advanceStep, submitMarket, placeUserOrder, executeUserTake, handleTake, handlePull.
+//
 // A cell is a small order book. Live levels ({px, size, user}) sit in cell.bids / cell.asks, best
 // first; `size` is other participants' size and `user` is the user's own. Customers and other
 // market makers never pull their own quotes — a level only leaves the book by trading (or by being
@@ -36,7 +41,7 @@ function describeInstrument(kind, idx, book) {
     case 'straddle': return `${s[idx]} Straddle${suffix}`;
     case 'combo': return `${s[idx]} Combo${suffix}`;
     case 'strangle': { const [i, j] = decodePair(idx); return `${s[i]}/${s[j]} Strangle${suffix}`; }
-    case 'riskReversal': { const [i, j] = decodePair(idx); return `${s[i]}/${s[j]} Risk Reversal (${riskReversalCallsOver(idx) ? 'calls' : 'puts'} over)${suffix}`; }
+    case 'riskReversal': { const [i, j] = decodePair(idx); return `${s[i]}/${s[j]} Risk Reversal (${riskReversalCallsOver(idx) ? 'C+' : 'P+'})${suffix}`; }
     case 'callSpreadWide': { const [i, j] = decodePair(idx); return `${s[i]}/${s[j]} Call Spread${suffix}`; }
     case 'putSpreadWide': { const [i, j] = decodePair(idx); return `${s[i]}/${s[j]} Put Spread${suffix}`; }
     case 'butterfly': { const [i, j, k] = decodeTriple(idx); return `${s[i]}/${s[j]}/${s[k]} Butterfly${suffix}`; }
@@ -52,6 +57,11 @@ function levelCap(kind, book) {
   if (kind === 'callSpread' || kind === 'putSpread') return 1;
   return 2;
 }
+
+// How many levels a book keeps. The deprecated engine keeps only what's visible (anything pushed further down
+// drops off); a scripted session keeps the size behind the top too — the top-of-book view shows only the best
+// price, and you have to remember there's more behind it.
+function storeCap(kind, book) { return isScripted() ? 20 : levelCap(kind, book); }
 
 const AMBIENT_SIZE_POOL = [5, 10, 15, 20, 25, 35, 50];
 const BIG_SIZE_POOL = [50, 60, 75, 80, 90, 100];
@@ -123,7 +133,7 @@ function notifyDropped(kind, idx, book, dropped) {
 
 // `mine`: the line is about something you did yourself (between steps), not a step's event.
 function logFlow(text, color, mine) {
-  APP.history.unshift({ id: APP.util.uid(), text, color, ts: APP.session.elapsedSec, step: APP.config.mode === 'steps' ? APP.session.step : null, mine: !!mine });
+  APP.history.unshift({ id: APP.util.uid(), text, color, ts: APP.session.elapsedSec, step: isStepMode() ? APP.session.step : null, mine: !!mine });
   if (APP.history.length > 300) APP.history.length = 300;
   if (color !== 'gray') flashFlowPanel(color === 'green' ? 'green' : 'red');
 }
@@ -195,12 +205,16 @@ function ensureSpreadBookSlot(kind, idx) {
   const active = APP.spreadBook.active;
   if (active.some(a => a.kind === kind && a.idx === idx)) return true;
   if (active.length < 2) { active.push({ kind, idx }); return true; }
+  // a slot can be reused once nobody is quoting in it; in a scripted session that includes one holding only an
+  // old quote of the user's (it's pulled, and they're told) — otherwise two old quotes would block the book
   const evictAt = active.findIndex(a => {
     const c = spreadBookCellFor(a.kind, a.idx);
-    return !hasLevels(c) && !c.rfqSide;
+    return !c.rfqSide && (isScripted() ? !(c.bids.some(l => l.size > 0) || c.asks.some(l => l.size > 0)) : !hasLevels(c));
   });
   if (evictAt === -1) return false;
-  Object.assign(spreadBookCellFor(active[evictAt].kind, active[evictAt].idx), makeCell());
+  const old = active[evictAt], oldCell = spreadBookCellFor(old.kind, old.idx);
+  if (userHasOrders(oldCell)) toast(`Your quote in ${describeInstrument(old.kind, old.idx, true)} was pulled to make room in the spread book.`);
+  Object.assign(oldCell, makeCell());
   active.splice(evictAt, 1, { kind, idx });
   return true;
 }
@@ -842,7 +856,7 @@ function stepEvent() {
 
 function validateOrderPrice(kind, side, px) {
   if (isNaN(px)) return 'Enter a price.';
-  if (isSignedKind(kind)) return null; // strike-relative combos — negative/zero are legitimate
+  if (canBeNegative(kind)) return null; // strike-relative combos, and structures with a short leg — negative/zero are legitimate
   if (kind === 'call' || kind === 'put') {
     if (side === 'bid' && px < 0) return 'Bid cannot be negative.';
     if (side === 'ask' && px <= 0) return 'Offer must be positive.';
@@ -852,8 +866,9 @@ function validateOrderPrice(kind, side, px) {
   return null;
 }
 
-// Rest an order of the user's own on one side of a cell's book.
-function placeUserOrder(kind, idx, book, side, px, size) {
+// Rests an order of the user's own on one side of a cell's book (shared by both engines). Returns
+// {ok, px, res, widthBefore, sideArr} or {error}.
+function restUserOrder(kind, idx, book, side, px, size) {
   if (!running()) return { error: 'Session is not running.' };
   const cell = getCell(kind, idx, book);
   if (!cell) return { error: 'No such market.' };
@@ -870,17 +885,29 @@ function placeUserOrder(kind, idx, book, side, px, size) {
     return { error: `Top of book only: a ${side === 'bid' ? 'bid' : 'offer'} must be ${fmt(best.px)} or ${side === 'bid' ? 'higher' : 'lower'}.` };
   }
   const widthBefore = (cell.bids[0] && cell.asks[0]) ? cell.asks[0].px - cell.bids[0].px : null;
-  const res = insertLevel(cell, side, px, size, 'user', cap);
+  // you can only quote where you'd be seen: within the visible levels (even where more is kept behind them)
+  const visiblePos = (side === 'bid' ? cell.bids : cell.asks).filter(l => side === 'bid' ? l.px > px + 1e-9 : l.px < px - 1e-9).length;
+  const res = visiblePos >= cap ? { placed: false } : insertLevel(cell, side, px, size, 'user', storeCap(kind, book));
   if (!res.placed) return { error: `Outside the top ${cap} level${cap > 1 ? 's' : ''} — price it better than the ${cap > 1 ? 'second-best' : 'best'} level.` };
   syncCell(cell);
   const sideArr = side === 'bid' ? cell.bids : cell.asks;
   const myLevel = sideArr.find(l => Math.abs(l.px - px) < 1e-9);
   if (myLevel && res.becameBest) myLevel.userImp = true; // an improvement: if it gets hit, the review knows
-  reviewQuote({ how: 'order', kind, idx, book, side, bid: side === 'bid' ? px : null, ask: side === 'ask' ? px : null, volume: size, top: !!(sideArr[0] && sideArr[0].user > 0) });
   notifyDropped(kind, idx, book, res.dropped);
   toast(`Order placed: ${side === 'bid' ? 'bid' : 'offer'} ${size} ${describeInstrument(kind, idx, book)} @ ${fmt(px)}`);
-  if (APP.config.mode === 'steps' && APP.session.phase === 'flow') logFlow(`You ${side === 'bid' ? 'bid' : 'offered'} ${fmt(px)} x${size} in ${describeInstrument(kind, idx, book)}`, 'gray', true);
+  if (isStepMode() && APP.session.phase === 'flow') logFlow(`You ${side === 'bid' ? 'bid' : 'offered'} ${fmt(px)} x${size} in ${describeInstrument(kind, idx, book)}`, 'gray', true);
   markActivity();
+  return { ok: true, px, res, widthBefore, sideArr, cell };
+}
+
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedPlaceOrder): rest the order, record it for
+// the old 0-10 review, and reward a big enough tightening with a trade.
+function placeUserOrder(kind, idx, book, side, px, size) {
+  const r = restUserOrder(kind, idx, book, side, px, size);
+  if (r.error) return r;
+  const { res, widthBefore, sideArr, cell } = r;
+  px = r.px;
+  reviewQuote({ how: 'order', kind, idx, book, side, bid: side === 'bid' ? px : null, ask: side === 'ask' ? px : null, volume: size, top: !!(sideArr[0] && sideArr[0].user > 0) });
   renderAll();
   // Tighten a two-sided market to 75% of its width or less and a customer trades with you: the reward
   // for spotting that the price you've just shown is worth something (an arbitrage, say).
@@ -919,10 +946,11 @@ function pullUserMarkets(kind, idx, book, side, px) {
   syncCell(cell);
   const what = `${side === 'bid' ? 'bid' : 'offer'} of ${fmt(px)} in ${describeInstrument(kind, idx, book)}`;
   toast(`You pulled your ${what}.`);
-  if (APP.config.mode === 'steps' && APP.session.phase === 'flow') logFlow(`You pulled your ${what}`, 'gray', true);
+  if (isStepMode() && APP.session.phase === 'flow') logFlow(`You pulled your ${what}`, 'gray', true);
   renderAll();
 }
 
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedHandlePull).
 // The Pull button under a top-of-book cell pulls the orders you can see there: your bid and / or offer
 // at the top of the book (or, if someone has beaten you on a side, your best order on that side).
 function handlePull(kind, idx, book) {
@@ -935,6 +963,7 @@ function handlePull(kind, idx, book) {
   });
 }
 
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedTake).
 // The user lifts the offer (side 'buy') or hits the bid (side 'sell') at the best level, for up to
 // the other participants' size there (never their own).
 function executeUserTake(kind, idx, book, side, qty) {
@@ -964,6 +993,7 @@ function executeUserTake(kind, idx, book, side, qty) {
   return { ok: true, qty: q };
 }
 
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedTakeAll).
 // Single-price view's Yours/Mine buttons: take everything available at the best price.
 function handleTake(kind, idx, book, side) {
   const cell = getCell(kind, idx, book);
@@ -1080,6 +1110,7 @@ function fireNextRfq() {
   if (!armNextRfq()) scheduleNextRfq(4000); // nothing to ask for right now
 }
 
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedSubmitMarket).
 // Turn a confirmed market into resting user levels (board / spread book), or resolve it as an IDB
 // print. bid/ask/bidSize/askSize are already-parsed numbers.
 function submitMarket(kind, idx, book, bid, ask, bidSize, askSize, isIdb) {
@@ -1245,6 +1276,7 @@ function tickClock() {
 // No clock: each press of Next brings the next event (see stepEvent). Time on the fair-value paths
 // moves on one notch per step, so the market still drifts the way the session's theme says.
 
+// DEPRECATED (random-flow engine; the scripted engine uses scriptedAdvanceStep).
 function advanceStep() {
   if (!running() || APP.config.mode !== 'steps' || APP.session.phase !== 'flow') return;
   if (APP.session.rfqActive) { toast('Make the market you were asked for first.'); return; }
@@ -1298,7 +1330,10 @@ function beginFlowPhase() {
   renderAll();
 }
 
+// DEPRECATED (random-flow engine; sessions start with startScriptedSession in scripted.js).
 function startSession() {
+  APP.session.engine = 'legacy';
+  APP.session.stepMode = APP.config.mode === 'steps';
   clearAllTimers();
   initMarket();
   closeTicket();
@@ -1343,6 +1378,8 @@ function endSession() {
 // "Reset configuration" to go back and change settings.
 function stopSession() {
   clearAllTimers();
+  if (APP.script) APP.script.token += 1; // abandons whatever the scripted engine was waiting for
+  if (typeof useNativeRandom === 'function') useNativeRandom(); // a scripted session's seeded stream ends with it
   closeTicket();
   APP.session.status = 'idle';
   APP.session.boardFrozen = false;

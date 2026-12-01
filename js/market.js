@@ -66,17 +66,25 @@ function valueAt(nodes, tSec) {
 function currentSpot() { return valueAt(APP.market.stockNodes, APP.session.elapsedSec); }
 function currentVolPct() { return valueAt(APP.market.volNodes, APP.session.elapsedSec); }
 function currentVol() { return currentVolPct() / 100; }
+// The vol at one strike: the at-the-money level plus the session's skew (put skew: lower strikes higher).
+// The deprecated random-flow engine has no skew, so for it this is just currentVol().
+function currentSkew() { return APP.market.skewNodes ? valueAt(APP.market.skewNodes, APP.session.elapsedSec) : (APP.market.skew || 0); }
+function volFor(K) { return Math.max(0.01, currentVol() + currentSkew() * Math.log(currentSpot() / K)); }
 
 // A future carries no cost of carry, so its options are priced undiscounted (Black-76): r = q = 0
 // makes BS(S=F) exactly that, and gives C - P = F - K with no r/c.
-function mktR() { return isFutureMode() ? 0 : APP.CONST.R; }
-function mktQ() { return isFutureMode() ? 0 : APP.CONST.Q; }
+// A scripted session with a stock prices its options off the stock's forward (stock + r/c) with no discounting, so
+// C - P = S - K + r/c exactly, for every strike — what the solver, the board and the position tracker all assume.
+// (The deprecated engine discounts as before.)
+function optionSpot() { return currentSpot() + (isScripted() && !isFutureMode() ? APP.market.rc : 0); }
+function mktR() { return isFutureMode() || isScripted() ? 0 : APP.CONST.R; }
+function mktQ() { return isFutureMode() || isScripted() ? 0 : APP.CONST.Q; }
 
 function fairCall(K) {
-  return BS.price(currentSpot(), K, APP.market.T, mktR(), mktQ(), currentVol(), 'call');
+  return BS.price(optionSpot(), K, APP.market.T, mktR(), mktQ(), volFor(K), 'call');
 }
 function fairPut(K) {
-  return BS.price(currentSpot(), K, APP.market.T, mktR(), mktQ(), currentVol(), 'put');
+  return BS.price(optionSpot(), K, APP.market.T, mktR(), mktQ(), volFor(K), 'put');
 }
 // P+S and B/W are quoted the way a floor combo actually trades: relative to the strike, not as a
 // raw stock-scale dollar sum. Parity (C - P = S - K + rc) means P+S's true dollar cost (S+P) is
@@ -109,20 +117,37 @@ function fairStraddle(K) { return fairCall(K) + fairPut(K); }
 // A combo is quoted as call-minus-put if the call is richer, or put-minus-call if the put is
 // richer — i.e. always |C-P| — precisely so that going "long the combo" is always a debit you
 // pay, never a credit you're paid to take on (see addTrade's 'combo' case for which leg is long).
-function fairCombo(K) { return Math.abs(fairCall(K) - fairPut(K)); }
+// A scripted session fixes each combo's direction when it opens (comboCallsOver), like the risk reversals: calls
+// over is long the call and short the put; its price may then go negative.
+function comboCallsOver(idx) {
+  const fixed = APP.market.comboCallsOver ? APP.market.comboCallsOver[idx] : null;
+  if (fixed != null) return fixed;
+  const K = APP.market.strikes[idx];
+  return fairCall(K) >= fairPut(K);
+}
+function fairCombo(K) {
+  const idx = APP.market.strikes.indexOf(K);
+  if (APP.market.comboCallsOver && idx >= 0 && APP.market.comboCallsOver[idx] != null) return (comboCallsOver(idx) ? 1 : -1) * (fairCall(K) - fairPut(K));
+  return Math.abs(fairCall(K) - fairPut(K));
+}
 function fairStrangle(idx) {
   const [i, j] = decodePair(idx), s = APP.market.strikes;
   return fairPut(s[i]) + fairCall(s[j]); // put at the lower strike, call at the upper
 }
-// A risk reversal is always quoted as a positive price, |call(upper) - put(lower)|: "calls over" when the
-// call is richer (long the call, short the put), "puts over" when the put is (long the put, short the call).
+// A risk reversal is "calls over" (C+: long the call at the upper strike, short the put at the lower) or "puts
+// over" (P+: the other way round). The deprecated engine picks whichever is richer each time it looks, so it's
+// always a positive price. A scripted session fixes each one's direction when it opens (rrCallsOver), so the
+// instrument never changes under you — and its price can then go negative.
 function riskReversalCallsOver(idx) {
+  const fixed = APP.market.rrCallsOver ? APP.market.rrCallsOver[idx] : null;
+  if (fixed != null) return fixed;
   const [i, j] = decodePair(idx), s = APP.market.strikes;
   return fairCall(s[j]) >= fairPut(s[i]);
 }
 function fairRiskReversal(idx) {
   const [i, j] = decodePair(idx), s = APP.market.strikes;
-  return Math.abs(fairCall(s[j]) - fairPut(s[i]));
+  const callMinusPut = fairCall(s[j]) - fairPut(s[i]);
+  return riskReversalCallsOver(idx) ? callMinusPut : -callMinusPut;
 }
 function fairCallSpreadWide(idx) {
   const [i, j] = decodePair(idx), s = APP.market.strikes;
@@ -174,8 +199,8 @@ function verticalMaxWidth() { return tickSize() >= 0.1 - 1e-9 ? 0.1 : 0.05; }
 // difference of its legs' vegas, so wings and verticals are naturally low-vega.
 function unitVega(kind, idx) {
   if (kind === 'stock') return 0;
-  const S = currentSpot(), T = APP.market.T, r = mktR(), q = mktQ(), vol = currentVol(), s = APP.market.strikes;
-  const v = (i) => BS.greeks(S, s[i], T, r, q, vol, 'call').vega; // a put at the same strike has the same vega
+  const S = optionSpot(), T = APP.market.T, r = mktR(), q = mktQ(), s = APP.market.strikes;
+  const v = (i) => BS.greeks(S, s[i], T, r, q, volFor(s[i]), 'call').vega; // a put at the same strike has the same vega
   switch (kind) {
     case 'call': case 'put': case 'ps': case 'bw': return v(idx);
     case 'straddle': return 2 * v(idx);
@@ -247,8 +272,13 @@ function intrinsicFor(kind, idx) {
 // Signed structures: P+S and B/W are strike-relative, so they can be worth less than nothing. (A risk
 // reversal can't: it's quoted as |call - put|.)
 function isSignedKind(kind) { return kind === 'ps' || kind === 'bw'; }
+// What may be quoted below zero. P+S and B/W always; in a scripted session, any structure with a short leg
+// (verticals, risk reversals, flies, condors) — a risk reversal's price really can go negative there, and
+// the others can be bid negative. A single option, a straddle or a strangle can't.
+const SHORT_LEG_KINDS = ['callSpread', 'putSpread', 'callSpreadWide', 'putSpreadWide', 'riskReversal', 'combo', 'butterfly', 'condor'];
+function canBeNegative(kind) { return isSignedKind(kind) || (isScripted() && SHORT_LEG_KINDS.includes(kind)); }
 function priceFloorFor(kind, idx) {
-  if (isSignedKind(kind)) return -Infinity;
+  if (canBeNegative(kind)) return -Infinity;
   return Math.max(tickSize(), idx == null ? 0 : APP.util.ct(intrinsicFor(kind, idx)));
 }
 
@@ -303,7 +333,11 @@ function popularity(kind, idx) {
 // --- session bootstrap -----------------------------------------------------
 
 // The main-board option kinds for the current delta-1 mode, in display order.
-function mainOptionKinds() { return isFutureMode() ? ['call', 'put', 'straddle'] : ['ps', 'call', 'put', 'bw']; }
+// (A scripted stock session can switch P+S and B/W off.)
+function mainOptionKinds() {
+  if (isFutureMode()) return ['call', 'put', 'straddle'];
+  return isScripted() && APP.config.psBwOn === false ? ['call', 'put'] : ['ps', 'call', 'put', 'bw'];
+}
 
 function enumerateBoardCells() {
   const N = APP.market.strikes.length;
@@ -389,6 +423,11 @@ function initMarket() {
   APP.market.T = APP.CONST.DTE_DAYS / 365;
   APP.market.rc = isFutureMode() ? 0 : APP.util.rt(spot0 * (Math.exp((APP.CONST.R - APP.CONST.Q) * APP.market.T) - 1));
   APP.instruments.rc.value = APP.market.rc;
+  APP.market.skew = 0;      // no skew in the random-flow engine
+  APP.market.skewNodes = null;
+  APP.market.rrCallsOver = null; // ... and its risk reversals pick their direction as they go
+  APP.market.comboCallsOver = null;
+  APP.market.futMult = 100;
   APP.market._fixedStockQuote = null; // re-rolled once, then held for the whole session if the delta-1 is fixed
 
   // the flow concentrates on three strikes: the at-the-money one and the ones either side of it

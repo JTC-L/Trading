@@ -1,3 +1,6 @@
+// DEPRECATED (random-flow engine): scripted sessions are reviewed by scriptreview.js. The recording functions
+// below (reviewTrade, reviewQuote...) are still called from shared code, harmlessly.
+//
 // End-of-session review. While a session runs this quietly records what the user did — every trade, every
 // market they made, their risk over time, the arbitrages that were on the screen — and at the end it turns
 // that into a score out of 10 with feedback. Put-call parity is the point of the exercise, so it carries

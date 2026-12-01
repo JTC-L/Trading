@@ -72,6 +72,7 @@ section h2, aside h2 { margin: 0 0 6px 0; font-size: 0.85em; color: #444; }
 
 .cfg-toggles { display: flex; flex-wrap: wrap; gap: 10px 18px; }
 .cfg-toggle { font-size: 0.85em; display: flex; align-items: center; gap: 5px; }
+.cfg-toggle.cfg-off { opacity: 0.45; } /* not available in this mode (P+S and B/W with a future) */
 .cfg-radiogroup { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 0.82em; }
 .cfg-label { color: #666; margin-right: 2px; }
 
@@ -126,8 +127,8 @@ section h2, aside h2 { margin: 0 0 6px 0; font-size: 0.85em; color: #444; }
 .clockbar { height: 100%; background: #1554d6; width: 0%; transition: width 0.4s linear; }
 #nextStepBtn { border: none; background: #1554d6; color: #fff; padding: 5px 14px; border-radius: 6px; font-weight: 700; font-size: 0.95em; cursor: pointer; white-space: nowrap; }
 #nextStepBtn:disabled { background: #888; }
-#restartBtn, #resetConfigBtn { border: none; padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 0.95em; }
-#restartBtn { background: #1554d6; color: #fff; }
+#restartBtn, #newSessionBtn, #resetConfigBtn { border: none; padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 0.95em; }
+#restartBtn, #newSessionBtn { background: #1554d6; color: #fff; }
 #resetConfigBtn { background: #888; color: #fff; }
 
 #mainGrid {
@@ -500,3 +501,36 @@ section h2, aside h2 { margin: 0 0 6px 0; font-size: 0.85em; color: #444; }
 .imp-trade { font-size: 1.15em; background: #eaf7ee; border: 2px solid #1fa855; border-radius: 8px; padding: 6px 18px; }
 .ladder td.half.you { box-shadow: inset 0 0 0 3px #1554d6; background-color: #eef3ff; }
 .hlbadge.you { border-color: #1554d6; color: #1554d6; }
+
+/* ---- scripted engine: the prompt bar above the board, and the multipliers ---- */
+#promptBar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px 0; padding: 6px 10px; border-radius: 6px; font-size: 0.9em; border: 1px solid #c9d6ea; background: #eef4fc; }
+#promptBar.prompt-ask { border: 2px solid #2563eb; background: #eef4fc; }
+#promptBar.prompt-warn { border: 2px solid #d97706; background: #fff7e8; }
+#promptBar.prompt-bad { border: 2px solid #e02424; background: #fdeeee; }
+#promptBar.prompt-good { border: 2px solid #16a34a; background: #ecfaf0; }
+#promptBar .prompt-text { flex: 1 1 auto; }
+#promptBar .prompt-note { color: #666; font-size: 0.9em; }
+#promptBar input { width: 7em; font-size: 1em; padding: 2px 4px; }
+#promptBar .prompt-btn { font-size: 0.95em; padding: 3px 10px; }
+#promptBar .prompt-btn.primary { background: #2563eb; color: #fff; border: 1px solid #1d4ed8; border-radius: 4px; }
+small.mult { font-weight: 400; color: #777; font-size: 0.75em; }
+.rfq-row.rfq-sizes input { font-size: 0.58em; color: #555; }
+/* ---- the scripted session's review ---- */
+.sr-score { font-size: 2.6em; font-weight: 800; color: #1554d6; text-align: center; }
+.sr-sub { text-align: center; color: #555; margin-top: 0; }
+.sr-quiz { text-align: center; }
+.sr-quiz-btns { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 10px; }
+.sr-quiz-btns button { font-size: 1em; padding: 6px 16px; }
+.sr-step { border-top: 1px solid #e3e3e3; padding: 8px 0; }
+.sr-step h4 { margin: 4px 0 6px 0; }
+.sr-node { margin: 0 0 8px 10px; font-size: 0.92em; line-height: 1.45; }
+.sr-parts { margin-top: 3px; color: #333; }
+.sr-note { color: #a15c00; }
+.sr-ok { color: #16a34a; font-weight: 700; }
+.sr-half { color: #d97706; font-weight: 700; }
+.sr-bad { color: #e02424; font-weight: 700; }
+.cfg-err { color: #c0392b; display: block; min-height: 1em; }
+#cfgSessionCode { width: 9em; font-size: 1em; padding: 2px 6px; }
+.sr-quiz-table { border-collapse: collapse; margin: 10px auto; font-size: 0.9em; text-align: left; }
+.sr-quiz-table th, .sr-quiz-table td { border-bottom: 1px solid #e3e3e3; padding: 4px 8px; }
+.sr-quiz-table select { font-size: 0.95em; }

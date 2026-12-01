@@ -59,13 +59,19 @@
           <h3>Difficulty</h3>
 
           <div class="cfg-row cfg-radiogroup">
+            <span class="cfg-label">Hedging rule:</span>
+            <label title="Every fill must be hedgeable at a profit against what's showing"><input type="radio" name="sessionType" value="arb" class="cfg-input"> Arbitrage</label>
+            <label title="Every fill must carry enough edge for its risk"><input type="radio" name="sessionType" value="edge" class="cfg-input"> Edge</label>
+          </div>
+
+          <div class="cfg-row cfg-radiogroup">
             <span class="cfg-label">Trading:</span>
             <label><input type="radio" name="simMode" value="timed" class="cfg-input"> Timed</label>
             <label><input type="radio" name="simMode" value="steps" class="cfg-input"> Step by step</label>
           </div>
 
           <div class="cfg-row" id="cfgPaceRow">
-            <label class="slider-label">Trade pace <b id="cfgTradePaceLabel"></b></label>
+            <label class="slider-label">Step pace <b id="cfgTradePaceLabel"></b></label>
             <div class="slider-row">
               <span class="slider-end">0.5</span>
               <input type="range" id="cfgTradePace" class="cfg-input" min="0.5" max="4" step="0.1">
@@ -86,7 +92,8 @@
           <div class="cfg-row cfg-toggles">
             <label class="cfg-toggle"><input type="checkbox" id="cfgSpreadsOn" class="cfg-input"> Vertical spreads</label>
             <label class="cfg-toggle"><input type="checkbox" id="cfgSpreadBookOn" class="cfg-input"> Spread book</label>
-            <label class="cfg-toggle"><input type="checkbox" id="cfgIdbOn" class="cfg-input"> IDB</label>
+            <label class="cfg-toggle" id="cfgPsBwLabel" title="Stock only: with a future there's no r/c, so P+S and B/W aren't tradeable"><input type="checkbox" id="cfgPsBwOn" class="cfg-input"> P+S and B/W (stock)</label>
+            <label class="cfg-toggle" title="A broker calls once a session asking for a quote; the board is frozen until you give one"><input type="checkbox" id="cfgIdbOn" class="cfg-input"> IDB</label>
           </div>
         </div>
 
@@ -105,6 +112,12 @@
             <input type="range" id="cfgSimLength" class="cfg-input" min="5" max="20" step="1">
             <span class="slider-end">20m</span>
           </div>
+        </div>
+
+        <div class="cfg-row">
+          <label class="slider-label" for="cfgSessionCode">Session name <small>(optional: any name or code — the same name and settings give the same game, to replay one or play the one a friend played)</small></label>
+          <input type="text" id="cfgSessionCode" class="cfg-input" maxlength="200" placeholder="new session" autocomplete="off">
+          <small id="cfgSessionCodeErr" class="cfg-err"></small>
         </div>
 
         <div class="cfg-row hidden" id="cfgStepsRow">
@@ -180,7 +193,8 @@
       </div>
       <div class="summary-actions">
         <span id="statusBanner"></span>
-        <button id="restartBtn">Restart</button>
+        <button id="restartBtn" title="Play this session again from the start">Restart</button>
+        <button id="newSessionBtn" title="A new session with the same settings">New session</button>
         <button id="resetConfigBtn">Reset configuration</button>
       </div>
     </header>
@@ -191,6 +205,7 @@
           <div id="stockBox" class="instrument-box big"></div>
           <div id="rcBox" class="instrument-box rc"></div>
         </div>
+        <div id="promptBar" class="hidden"></div>
         <div id="colHeaders" class="colheaders"></div>
         <div id="boardGridWrap">
           <div id="mainRow" class="main-row"></div>
@@ -259,7 +274,9 @@
       <h2>Session complete</h2>
       <div id="simFinalStats"></div>
       <div class="results-actions">
-        <button id="simRetryBtn" class="start-btn">Retry</button>
+        <button id="simReportBtn" class="start-btn hidden" title="Save this review as a PDF">Download feedback (PDF)</button>
+        <button id="simRetryBtn" class="start-btn" title="Play the same session again">Replay this session</button>
+        <button id="simNewBtn" class="start-btn" title="A new session with the same settings">New session</button>
         <button id="simReconfigBtn">Reconfigure</button>
         <button id="simHomeBtn">Home</button>
       </div>
@@ -277,10 +294,23 @@
 
 <script src="js/blackscholes.js"></script>
 <script src="js/state.js"></script>
+<script src="js/seed.js"></script>
 <script src="js/market.js"></script>
 <script src="js/arb.js"></script>
 <script src="js/position.js"></script>
 <script src="js/simulation.js"></script>
+<script src="js/solver.js"></script>
+<script src="js/scenario.js"></script>
+<script src="js/patterns.js"></script>
+<script src="js/edge.js"></script>
+<script src="js/customers.js"></script>
+<script src="js/templates.js"></script>
+<script src="js/edgeladder.js"></script>
+<script src="js/offscript.js"></script>
+<script src="js/scriptreview.js"></script>
+<script src="js/report.js"></script>
+<script src="js/idb.js"></script>
+<script src="js/scripted.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/drills.js"></script>
 <script src="js/drillexplain.js"></script>

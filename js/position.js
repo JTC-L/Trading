@@ -29,7 +29,16 @@ function addTradeLegs(kind, idx, side, qty, price) {
       legs.push({ type: 'put', strike: strikes[idx], qty: s, entryPrice: price });
       break;
     case 'bw': {
-      // B/W = long stock + short call, but quoted strike-relative: traded price = Put + rc, so
+      if (isScripted()) {
+        // The scripted engine books a B/W the way it's quoted and priced (solver.js): its price is the put plus
+        // r/c, so buying it at the offer is the position that's worth more as that price rises — the call less the
+        // stock (C - S = P + r/c - K): short the stock, long the call, the call entered at price - K + S.
+        const stockPx = currentSpot();
+        legs.push({ type: 'stock', qty: -s * 100, entryPrice: stockPx });
+        legs.push({ type: 'call', strike: strikes[idx], qty: s, entryPrice: price - strikes[idx] + stockPx });
+        break;
+      }
+      // (Deprecated engine.) B/W = long stock + short call, but quoted strike-relative: traded price = Put + rc, so
       // the true debit (stock - call) is K - price. Buying B/W => +stock, -call.
       const stockPx = currentSpot();
       const trueDebit = strikes[idx] - price;
@@ -76,7 +85,7 @@ function addTradeLegs(kind, idx, side, qty, price) {
       // never a credit you're paid to take on. Whichever side is richer is the long leg.
       const K = strikes[idx];
       const fc = fairCall(K), fp = fairPut(K);
-      if (fc >= fp) {
+      if (comboCallsOver(idx)) {
         legs.push({ type: 'call', strike: K, qty: s, entryPrice: price + fp });
         legs.push({ type: 'put', strike: K, qty: -s, entryPrice: fp });
       } else {
@@ -95,13 +104,13 @@ function addTradeLegs(kind, idx, side, qty, price) {
       break;
     }
     case 'riskReversal': {
-      // Quoted as |call(upper) - put(lower)|, always a debit you pay to buy. Calls over (the call is
-      // richer): buy = long the call at the upper strike, short the put at the lower. Puts over (the
-      // put is richer): buy = long the put at the lower strike, short the call at the upper.
+      // Calls over (C+): buy = long the call at the upper strike, short the put at the lower. Puts over
+      // (P+): buy = long the put at the lower strike, short the call at the upper. (See riskReversalCallsOver:
+      // a scripted session fixes the direction, so the price may be negative.)
       const [i, j] = decodePair(idx);
       const kLo = strikes[i], kHi = strikes[j];
       const fc = fairCall(kHi), fp = fairPut(kLo);
-      if (fc >= fp) {
+      if (riskReversalCallsOver(idx)) {
         legs.push({ type: 'call', strike: kHi, qty: s, entryPrice: price + fp });
         legs.push({ type: 'put', strike: kLo, qty: -s, entryPrice: fp });
       } else {
@@ -151,10 +160,14 @@ function addTradeLegs(kind, idx, side, qty, price) {
   legs.forEach(l => { l.time = APP.session.elapsedSec; APP.position.legs.push(l); });
 }
 
+// (Holding a stock to expiry costs its carry, the r/c, in a scripted session — see optionSpot in market.js.)
+function stockCarry() { return isScripted() && !isFutureMode() ? APP.market.rc : 0; }
+
 function payoffAt(ST) {
   let total = 0;
+  const carry = stockCarry();
   APP.position.legs.forEach(l => {
-    if (l.type === 'stock') { total += l.qty * (ST - l.entryPrice); return; }
+    if (l.type === 'stock') { total += l.qty * (ST - l.entryPrice - carry); return; }
     const val = l.type === 'call' ? Math.max(ST - l.strike, 0) - l.entryPrice : Math.max(l.strike - ST, 0) - l.entryPrice;
     total += l.qty * 100 * val; // contracts -> shares
   });
@@ -164,23 +177,23 @@ function payoffAt(ST) {
 // P&L if the position is marked at today's Black-Scholes value with the underlying at ST (time and
 // vol held where they are now) — the smooth companion to payoffAt()'s expiry hockey stick.
 function bsPnlAt(ST) {
-  const T = APP.market.T, r = mktR(), q = mktQ(), vol = currentVol();
+  const T = APP.market.T, r = mktR(), q = mktQ();
   let total = 0;
   APP.position.legs.forEach(l => {
     if (l.type === 'stock') { total += l.qty * (ST - l.entryPrice); return; }
-    total += l.qty * 100 * (BS.price(ST, l.strike, T, r, q, vol, l.type) - l.entryPrice);
+    total += l.qty * 100 * (BS.price(ST + stockCarry(), l.strike, T, r, q, volFor(l.strike), l.type) - l.entryPrice);
   });
   return total;
 }
 
 function currentGreeksTotal() {
-  const S = currentSpot(), T = APP.market.T, r = mktR(), q = mktQ(), vol = currentVol();
+  const S = optionSpot(), T = APP.market.T, r = mktR(), q = mktQ();
   const tot = { delta: 0, gamma: 0, vega: 0, theta: 0 };
   APP.position.legs.forEach(l => {
     if (l.type === 'stock') {
       tot.delta += l.qty;
     } else {
-      const g = BS.greeks(S, l.strike, T, r, q, vol, l.type);
+      const g = BS.greeks(S, l.strike, T, r, q, volFor(l.strike), l.type);
       const mult = l.qty * 100; // contracts -> shares
       tot.delta += mult * g.delta;
       tot.gamma += mult * g.gamma;
