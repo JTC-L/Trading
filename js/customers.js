@@ -1,4 +1,4 @@
-// The customers in a scripted session (SIMULATION-REDESIGN.md section 6, "Several customers").
+// The customers in a scripted session (README.md, "Simulation").
 //
 // 2 to 5 of them, each one of: informed on vol (they know what the story does to vol and skew), informed on delta
 // (what it does to the future), informed on both, or uninformed (no view: either way). Informed customers only

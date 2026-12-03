@@ -37,6 +37,7 @@ function initScriptedMarket() {
   APP.market._fixedStockQuote = null;
   Math.random(); // (the draw that used to pick the future's multiplier: kept, so sessions stay as they were)
   APP.market.futMult = OPTION_MULTIPLIER; // the future has the options' multiplier (answers of 2026-12-01)
+  APP.market.vertical0 = null; APP.market.anchor = null; // (the model, until recordVerticalFairs fixes the verticals)
 
   const F = scriptedFuturePrice(APP.market.tick);
   // at-the-money straddle about 8-12% of the price (the worked example: 10 on 97), with a put skew
@@ -97,6 +98,7 @@ function initScriptedMarket() {
   initInstrumentUniverse();
   initSpreadBook();
   initEdgeModel(); // after the universe: it measures the at-the-money call (else a replay's first run differs)
+  recordVerticalFairs();
 }
 
 // ---- the story ---------------------------------------------------------------------------
@@ -178,6 +180,22 @@ function unitRisk(kind, idx) {
   return { delta: delta * 100, vega: vega * 100, vegaRisk: vegaRiskOf(vk) };
 }
 
+// Verticals keep their start-of-session fair value (answers of 2026-12-02): the vol curve isn't flat, and a vertical is so
+// low risk that the story's vol and skew changes should leave it largely unchanged. They're valued on the vol curve as it
+// was at the start (market.js: frozenCall), so only the future moves them; the options are built on them from the
+// at-the-money call (anchoredCall), which keeps the board free of arbitrage between options and verticals. Only with
+// strikes close together: far apart, a vertical carries real vega and skew risk, and its value follows the model.
+function recordVerticalFairs() {
+  APP.market.vertical0 = null;
+  APP.market.anchor = null;
+  if (APP.market.wideStrikes) return;
+  const s = APP.market.strikes, N = s.length, a = APP.market.focus[Math.floor(APP.market.focus.length / 2)] || 0;
+  const parityOk = s.every(K => Math.abs(fairCall(K) - fairPut(K) - (optionSpot() - K)) < 1e-9); // (no discounting)
+  if (N < 2 || !parityOk) return;
+  APP.market.vertical0 = { vol: currentVol(), skew: currentSkew() };
+  APP.market.anchor = { idx: a };
+}
+
 function initEdgeModel() {
   const t = APP.market.tick;
   const std = APP.util.choice([100, 200, 500]);
@@ -201,7 +219,8 @@ function edgePerLot(kind, idx, lots) {
 // offer strictly above, so markets built this way never make an arbitrage between them.
 function quoteAroundFair(kind, idx, lots) {
   const t = tickSize(), fair = fairMid(kind, idx);
-  const hw = Math.max(t, edgePerLot(kind, idx, lots));
+  // verticals are quoted tight, whatever the size: half the model's edge for standard size (answers of 2026-12-02)
+  const hw = Math.max(t, isVerticalKind(kind) ? 0.5 * edgePerLot(kind, idx, APP.market.edge.std) : edgePerLot(kind, idx, lots));
   const bid = Math.round(Math.floor((fair - hw) / t + 1e-9) * t * 100) / 100;
   const ask = Math.round(Math.ceil((fair + hw) / t - 1e-9) * t * 100) / 100;
   return { bid: Math.max(bid, priceFloorFor(kind, idx)), ask };
@@ -279,7 +298,8 @@ function seedOpeningBoard() {
   let shown = 0;
   pool.sort(() => Math.random() - 0.5).forEach(({ kind, idx }) => {
     if (shown >= 4 || nearlyWorthless(kind, idx)) return;
-    const lots = kind === 'straddle' ? std * APP.util.choice([1, 2]) : std;
+    // the opening verticals show in size (LOW_RISK_BENCH_SIZE times standard): a low-risk benchmark from the start
+    const lots = kind === 'straddle' ? std * APP.util.choice([1, 2]) : isVerticalKind(kind) ? LOW_RISK_BENCH_SIZE * std : std;
     if (setCustomerMarket(kind, idx, false, quoteAroundFair(kind, idx, lots), lots, lots)) shown++; // (within the caps)
   });
 }

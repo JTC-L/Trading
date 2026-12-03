@@ -1,4 +1,4 @@
-// The edge-mode ladder (SIMULATION-REDESIGN.md section 5, "Edge mode: the ladder"), modelled on the live mock:
+// The edge-mode ladder (README.md, "Simulation"), modelled on the live mock:
 //
 //   1 edgeAtm      — a market in an at-the-money option, standard size. Theo comes through a wide market in the
 //                    other option at the strike; a neighbouring option is there as a low-risk hedge.
@@ -176,6 +176,11 @@ const EDGE_TEMPLATES = {
         if (!isEmptyCell(type, k, false)) continue;
         const ys = neighbours(k).filter(j => !getCell(type, j, false).rfqSide);
         if (!ys.length) continue;
+        // the markets it's priced from must be current (templates.js): stale ones at these strikes move back first
+        [k].concat(ys).forEach(j => {
+          ['call', 'put', 'straddle'].forEach(kd => { const c = getCell(kd, j, false); if (c && c.staleSince != null) recenterCell(kd, j, false, true); });
+          ['callSpread', 'putSpread'].forEach(kd => [j - 1, j].forEach(i => { const c = i >= 0 && getCell(kd, i, false); if (c && c.staleSince != null) recenterCell(kd, i, false, true); }));
+        });
         const snap = snapshotBoard();
         ensureTheoRoute(type, k);
         ys.forEach(j => { if (!hasCust(getCell(type, j, false))) addAmbient(type, j, false, stdLots()); });

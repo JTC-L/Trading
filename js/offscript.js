@@ -1,4 +1,4 @@
-// Off-script trading (SIMULATION-REDESIGN.md section 7, "Off-script trades").
+// Off-script trading (README.md, "Simulation").
 //
 //   Orders: the user may put orders in freely, and is never rewarded with a trade for it. But an order that's
 //   mispriced against the screen — a bid above what the other books say it costs to buy, an offer below what
@@ -10,6 +10,8 @@
 //   anything else waits until the step is done. Between steps, taking a price when you were flat is off script:
 //   the market is refreshed, and you must flatten. A profitable flatten (you found an arbitrage) is rewarded; one
 //   you can't flatten is wrong. (Carrying a position from an earlier step, a take is just you managing it.)
+//   Taking a stale market (templates.js, staleTake) corrects it and every other stale market; it's scored on
+//   taking the best opportunity showing, on the step it went stale.
 
 // The user's best order on each side of every market, if it's the best price there and mispriced: the first one
 // found, as {kind, idx, book, side ('bid' | 'ask'), px, qty}, or null.
@@ -35,9 +37,13 @@ async function pickOffOrder(o) {
   rec.customer = pickOffCustomer();
   logCustomerAct(rec.customer, `picked off your ${o.side === 'bid' ? 'bid' : 'offer'} of ${fmt(o.px)} in ${desc}`, false);
   const before = positionVector(), ST = currentSpot(), pnlBefore = payoffAt(ST);
-  pickOffLevel(o.kind, o.idx, o.book, custSide, o.qty);
+  rec.legsFrom = APP.position.legs.length; // (the trade's legs: the fill and everything done after it)
+  const theoPO = isEdgeMode() ? theoFor(o.kind, o.idx, o.book) : null; // (edge mode: hedge, and the edge given up against theo)
+  if (isEdgeMode()) customerTrade(o.kind, o.idx, o.book, getCell(o.kind, o.idx, o.book), custSide, o.qty);
+  else pickOffLevel(o.kind, o.idx, o.book, custSide, o.qty);
+  snapNode(node, `A customer ${custSide === 'buy' ? 'bought' : 'sold'} ${o.qty} at ${fmt(o.px)}: your ${o.side === 'bid' ? 'bid' : 'offer'} was picked off`, o); // explain.js
   await flattenAndGiveLoss(rec, before, pnlBefore, ST,
-    `A customer ${custSide === 'buy' ? 'bought' : 'sold'} <b>${o.qty} ${desc}</b> from you at ${fmt(o.px)}: your ${o.side === 'bid' ? 'bid' : 'offer'} was ${o.side === 'bid' ? 'above' : 'below'} what the other markets say it's worth (${fmt4(o.implied)}). Flatten your position (the payoff chart is hidden until you have).`);
+    `A customer ${custSide === 'buy' ? 'bought' : 'sold'} <b>${o.qty} ${desc}</b> ${custSide === 'buy' ? 'from' : 'to'} you at ${fmt(o.px)}: your ${o.side === 'bid' ? 'bid' : 'offer'} was ${o.side === 'bid' ? 'above' : 'below'} what the other markets say it's worth. Flatten your position (the payoff chart is hidden until you have).`, null, theoPO);
   node.score = rec.lossRight ? (rec.lossRight === 1 ? 1 : 0.5) : 0; // what's scored is getting the loss right
   return node;
 }
@@ -93,7 +99,7 @@ function offScriptTake(ev, before, pnlBefore, lvl) {
     }
   }
   const desc = describeInstrument(ev.kind, ev.idx, ev.book);
-  const node = { step: APP.session.step, type: 'offScript', desc, side: ev.side, px: ev.px, qty: ev.qty, score: 0 };
+  const node = { step: APP.session.step, type: 'offScript', desc, side: ev.side, px: ev.px, qty: ev.qty, score: 0, stale: ev.stale || null };
   APP.script.nodes.push(node);
   betweenSteps(async () => {
     node.hedged = await hedgeUntilFlat(before,
@@ -101,6 +107,15 @@ function offScriptTake(ev, before, pnlBefore, lvl) {
     if (!node.hedged) { say('Left unhedged — that one counts as wrong.', 'bad'); return; }
     node.pnl = payoffAt(currentSpot()) - pnlBefore;
     node.score = node.pnl > 1e-6 ? 1 : 0;
+    const st = node.stale;
+    if (st) { // a stale market picked off: the best one showing, on the step it went stale
+      node.score = (st.isBest ? 0.5 : 0) + (st.sameStep ? 0.5 : 0);
+      await ask({
+        text: `Flat${node.pnl > 1e-6 ? `, up ${fmt(node.pnl)}` : ''}. That market was stale, ${fmt4(st.edge)} a lot through fair${st.isBest ? ': the best opportunity showing' : ` (the best showing was ${fmt4(st.best)} a lot)`}${st.sameStep ? ', taken on the step it went stale' : ', but it had been stale since an earlier step'}. The other stale markets have now corrected.`,
+        tone: node.score === 1 ? 'good' : 'warn', buttons: [{ label: 'Continue', value: 'ok', primary: true }],
+      });
+      return;
+    }
     await ask({
       text: node.pnl > 1e-6 ? `Flat, and up ${fmt(node.pnl)}: that was an arbitrage. Nicely spotted.`
         : `Flat, ${node.pnl < -1e-6 ? `down ${fmt(-node.pnl)}` : 'for nothing'}: there was no arbitrage there.`,

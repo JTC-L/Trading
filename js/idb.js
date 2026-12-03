@@ -16,23 +16,37 @@ function idbStepsFor(seed, total) {
 }
 function idbStepFor(seed, total) { const s = idbStepsFor(seed, total); return s.length ? s[0] : null; } // (the first)
 
-// An option the board can price (with a bid of at least a tick), that nobody (the user included) is quoting and nobody
-// is asking for.
+// Something the board can price (a bid of at least a tick, unless it can go negative), that nobody (the user included)
+// is quoting or asking for: a kind of instrument at random first (answers of 2026-12-02: an even mix), outrights,
+// straddles, verticals or spread-book structures, then one of that kind.
 function pickIdbInstrument(size) {
-  const cands = [];
-  APP.market.strikes.forEach((_, i) => ['call', 'put'].forEach(kind => {
-    const c = getCell(kind, i, false);
-    if (!c || c.rfqSide || c.bids.length || c.asks.length || recentlyAsked(kind, i, false)) return;
-    const B = idbBest(kind, i, size);
-    if (B.bid == null || B.ask == null || B.ask - B.bid > scriptedMaxWidth() + 1e-9) return;
-    if (B.bid < tickSize() - 1e-9) return; // nearly worthless (strikes far apart): nobody asks for a market you can't bid
-    cands.push({ kind, idx: i });
-  }));
-  return cands.length ? APP.util.choice(cands) : null;
+  const N = APP.market.strikes.length, kinds = { outright: [], straddle: [], vertical: [], structure: [] };
+  for (let i = 0; i < N; i++) {
+    ['call', 'put'].forEach(k => kinds.outright.push({ kind: k, idx: i, book: false }));
+    kinds.straddle.push({ kind: 'straddle', idx: i, book: !isFutureMode() });
+    if (i < N - 1 && APP.config.spreadsOn) ['callSpread', 'putSpread'].forEach(k => kinds.vertical.push({ kind: k, idx: i, book: false }));
+    for (let j = i + 1; j < N; j++) {
+      if (j >= i + 2) ['callSpreadWide', 'putSpreadWide'].forEach(k => kinds.vertical.push({ kind: k, idx: encodePair(i, j), book: true }));
+      ['strangle', 'riskReversal'].forEach(k => kinds.structure.push({ kind: k, idx: encodePair(i, j), book: true }));
+      for (let k = j + 1; k < N; k++) if (k - j === j - i) kinds.structure.push({ kind: 'butterfly', idx: encodeTriple(i, j, k), book: true });
+    }
+  }
+  const usable = (o) => {
+    const c = getCell(o.kind, o.idx, o.book);
+    if (!c || c.rfqSide || c.bids.length || c.asks.length || recentlyAsked(o.kind, o.idx, o.book)) return false;
+    const B = idbBest(o.kind, o.idx, size, o.book);
+    if (B.bid == null || B.ask == null || B.ask - B.bid > scriptedMaxWidth() + 1e-9) return false;
+    return B.bid >= tickSize() - 1e-9 || canBeNegative(o.kind); // (nearly worthless: nobody asks for what you can't bid)
+  };
+  for (const ty of Object.keys(kinds).sort(() => Math.random() - 0.5)) {
+    const pick = kinds[ty].sort(() => Math.random() - 0.5).find(usable);
+    if (pick) return pick;
+  }
+  return null;
 }
 
-function idbBest(kind, idx, size) {
-  return isEdgeMode() ? edgeBestFor(kind, idx, false, size) : bestFor(kind, idx, false);
+function idbBest(kind, idx, size, book) {
+  return isEdgeMode() ? edgeBestFor(kind, idx, !!book, size) : bestFor(kind, idx, !!book);
 }
 
 const isIdbOpen = () => !!(APP.idb.active && APP.idb.active.scripted && APP.idb.active.status === 'awaiting_market');
@@ -42,17 +56,23 @@ async function idbCall() {
   const size = stdLots() * APP.util.choice([1, 2, 3]);
   const pick = pickIdbInstrument(size);
   if (!pick) return null;
-  const { kind, idx } = pick;
-  const desc = describeInstrument(kind, idx, false);
-  const best = idbBest(kind, idx, size);
-  const node = { step: APP.session.step, type: 'idb', kind, idx, book: false, desc, size, best, tries: [], mistakes: [], score: 0, traded: null };
+  const { kind, idx, book } = pick;
+  uncrossForRequest(kind, idx, book); // templates.js
+  const desc = describeInstrument(kind, idx, book);
+  const best = idbBest(kind, idx, size, book);
+  // the board moved since it was picked (stale markets corrected): the broker doesn't call about what can't be priced
+  if (best.bid == null || best.ask == null || best.bid >= best.ask - 1e-9 || (best.bid < tickSize() - 1e-9 && !canBeNegative(kind))) return null;
+  const node = { step: APP.session.step, type: 'idb', kind, idx, book: !!book, desc, size, best, tries: [], mistakes: [], score: 0, traded: null };
+  node.calc = explainBest(kind, idx, book, size, best); // explain.js
   APP.script.nodes.push(node);
   const custSide = Math.random() < 0.5 ? 'buy' : 'sell'; // what the broker's client wants, if the price is right
   // the call: the board is frozen until the user quotes
-  APP.idb.active = { scripted: true, kind, idx, status: 'awaiting_market', rfqSide: 'both', rfqVolume: size };
+  APP.idb.active = { scripted: true, kind, idx, book: !!book, status: 'awaiting_market', rfqSide: 'both', rfqVolume: size,
+    rfqMaxW: best.bid != null && best.ask != null ? Math.round((best.ask - best.bid) * 100) / 100 : null };
   APP.session.boardFrozen = true;
   APP.session.rfqActive = { type: 'idb' };
   logFlow(`IDB: a broker asks where you are in ${size} ${desc}`, 'gray');
+  snapNode(node, `The broker asks for ${size} ${desc}`, { kind, idx, book });
   const passed = ask({ text: `<b>The broker's on the line:</b> "Where are you in the <b>${desc}</b>, ${size} up?" Quote in the IDB panel — you can't trade on the board until you have.`,
     buttons: [{ label: 'No price', value: 'pass' }] }).then(() => 'pass'); // the user can always say no (scored as wrong)
   renderAll();
@@ -66,6 +86,7 @@ async function idbCall() {
     say('The broker: "No worries."', 'info');
     return node;
   }
+  snapNode(node, `You quote ${fmt(m.bid)} / ${fmt(m.ask)}`, { kind, idx, book });
   const j = isEdgeMode() ? judgeEdgeMarket(m, best) : judgeMarket(m, best);
   node.tries.push({ bid: m.bid, ask: m.ask, bidSize: size, askSize: size, judged: j, sizes: {} });
   APP.idb.log.unshift({ ts: APP.session.elapsedSec || 0, text: `${desc}: you quoted ${fmt(m.bid)} / ${fmt(m.ask)} in ${size}` });
@@ -77,11 +98,12 @@ async function idbCall() {
     const rec = { side, who: 'The broker\'s client', px, qty: size };
     node.mistakes.push(rec);
     const before = positionVector(), ST = currentSpot(), pnlBefore = payoffAt(ST);
+    rec.legsFrom = APP.position.legs.length; // (the trade's legs: the fill and everything done after it)
     addTrade(kind, idx, side === 'buy' ? 'sell' : 'buy', size, px, 'idb');
-    logFlow(`IDB: the broker's client ${side === 'buy' ? 'bought' : 'sold'} ${size} ${desc} at ${fmt(px)} from you`, 'red', true);
+    logFlow(`IDB: the broker's client ${side === 'buy' ? 'bought' : 'sold'} ${size} ${desc} at ${fmt(px)} ${side === 'buy' ? 'from' : 'to'} you`, 'red', true);
     node.traded = { side, qty: size, px, mistake: true };
     await flattenAndGiveLoss(rec, before, pnlBefore, ST,
-      `The broker's client ${side === 'buy' ? 'bought' : 'sold'} <b>${size} ${desc}</b> from you at ${fmt(px)} — that ${side === 'buy' ? 'offer' : 'bid'} ${isEdgeMode() && best.how[side === 'buy' ? 'ask' : 'bid'] !== 'arb' ? `gave up too much edge (theo ${fmt4(best.theo)})` : 'couldn\'t be hedged at a profit'}. Flatten your position (the payoff chart is hidden until you have).`);
+      `The broker's client ${side === 'buy' ? 'bought' : 'sold'} <b>${size} ${desc}</b> ${side === 'buy' ? 'from' : 'to'} you at ${fmt(px)} — that ${side === 'buy' ? 'offer' : 'bid'} ${isEdgeMode() && best.how[side === 'buy' ? 'ask' : 'bid'] !== 'arb' ? 'gave up too much edge' : 'couldn\'t be hedged at a profit'}. Flatten your position (the payoff chart is hidden until you have).`, null, isEdgeMode() ? best.theo : null);
     return node;
   }
   if (j.verdict !== 'perfect') { // too wide: nothing done
@@ -96,7 +118,7 @@ async function idbCall() {
   addTrade(kind, idx, custSide === 'buy' ? 'sell' : 'buy', size, px, 'idb');
   node.traded = { side: custSide, qty: size, px };
   const verb = custSide === 'buy' ? 'bought' : 'sold';
-  logFlow(`IDB: the broker's client ${verb} ${size} ${desc} at ${fmt(px)} from you`, 'red', true);
+  logFlow(`IDB: the broker's client ${verb} ${size} ${desc} at ${fmt(px)} ${verb === 'bought' ? 'from' : 'to'} you`, 'red', true);
   const text = `The broker: "Done — my client ${verb} <b>${size} ${desc}</b> at ${fmt(px)}."`;
   if (isEdgeMode()) {
     const how = edgeFillHow(best, userSide, px);
@@ -117,7 +139,7 @@ function scriptedSubmitIdb(bid, ask) {
   const { kind } = APP.idb.active;
   if (bid < 0 && !canBeNegative(kind)) return { error: 'The bid can\'t be negative.' };
   if (ask <= bid) return { error: 'The offer must be above the bid.' };
-  const maxW = scriptedMaxWidth();
+  const maxW = Math.max(scriptedMaxWidth(), APP.idb.active.rfqMaxW || 0); // (wider when the screen allows nothing tighter)
   if (Math.round((ask - bid) * 100) / 100 > maxW + 1e-9) return { error: `Too wide: at most ${fmt(maxW)} wide.` };
   emitUser({ type: 'idbMarket', bid, ask });
   return { ok: true };

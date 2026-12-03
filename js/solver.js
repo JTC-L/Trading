@@ -136,12 +136,20 @@ function lpMinimize(cost, A, b, ub) {
   run(c1, () => true);
   const infeas = rows.reduce((s, r, i) => s + (basis[i] >= 2 * n ? r[N] : 0), 0);
   if (infeas > 1e-7) return null;
+  // an artificial left in the basis at zero would be free to grow in phase 2 (it can't enter, but nothing stops it
+  // rising once in), breaking A x = b: pivot each one out on any real column (a row with none is redundant)
+  rows.forEach((r, i) => {
+    if (basis[i] < 2 * n) return;
+    for (let j = 0; j < 2 * n; j++) if (!basis.includes(j) && Math.abs(r[j]) > 1e-7) { pivot(i, j); return; }
+  });
   // phase 2: the real objective, artificials barred from re-entering
   const c2 = new Array(N).fill(0);
   for (let j = 0; j < n; j++) c2[j] = cost[j];
   if (!run(c2, j => j < 2 * n)) return null;
   const x = new Array(n).fill(0);
   rows.forEach((r, i) => { if (basis[i] < n) x[basis[i]] = r[N]; });
+  // (a check: the answer must meet every constraint)
+  if (A.some((row, i) => Math.abs(row.reduce((s, a, j) => s + a * x[j], 0) - b[i]) > 1e-6) || x.some((xi, j) => xi < -1e-7 || xi > ub[j] + 1e-7)) return null;
   return { x, obj: x.reduce((s, xi, j) => s + xi * cost[j], 0) };
 }
 

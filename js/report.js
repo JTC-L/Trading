@@ -1,5 +1,6 @@
-// The feedback report (answers of 2026-12-01): the session's review as a PDF, titled "yy/mm/dd hh:mm Mock Feedback"
-// (when the session ended). A file name can't hold "/" or ":", so the file is "yy-mm-dd hh-mm Mock Feedback.pdf".
+// The feedback report (answers of 2026-12-01): the session's review as a PDF, titled "yyyy/mm/dd hh:mm Mock Feedback
+// Report" (when the session ended). A file name can't hold "/" or ":", so the file is "yyyy-mm-dd hh-mm Mock Feedback
+// Report.pdf".
 // The PDF is written here (no library: the app runs offline from a file): A4 pages of Helvetica text, wrapped,
 // taken from the review as it's shown, so the two never disagree.
 
@@ -7,12 +8,13 @@ const PDF_PAGE = { w: 595, h: 842, margin: 50 };
 
 function reportStamp(d) {
   const p = (x) => String(x).padStart(2, '0');
-  return { yy: p(d.getFullYear() % 100), mm: p(d.getMonth() + 1), dd: p(d.getDate()), hh: p(d.getHours()), mi: p(d.getMinutes()) };
+  return { yyyy: String(d.getFullYear()), mm: p(d.getMonth() + 1), dd: p(d.getDate()), hh: p(d.getHours()), mi: p(d.getMinutes()) };
 }
-function reportTitle(d) { const s = reportStamp(d); return `${s.yy}/${s.mm}/${s.dd} ${s.hh}:${s.mi} Mock Feedback`; }
-function reportFileName(d) { const s = reportStamp(d); return `${s.yy}-${s.mm}-${s.dd} ${s.hh}-${s.mi} Mock Feedback.pdf`; }
+function reportTitle(d) { const s = reportStamp(d); return `${s.yyyy}/${s.mm}/${s.dd} ${s.hh}:${s.mi} Mock Feedback Report`; }
+function reportFileName(d) { const s = reportStamp(d); return `${s.yyyy}-${s.mm}-${s.dd} ${s.hh}-${s.mi} Mock Feedback Report.pdf`; }
 
-// The review as blocks of text: [{text, style: 'score' | 'h' | 'p' | 'note' | 'parts'}].
+// The review as blocks: [{text, style: 'score' | 'h' | 'p' | 'calc' | 'note' | 'parts'}], and {style: 'board', snap}
+// where the review placed a board snapshot (explain.js).
 function reviewBlocks(el) {
   const out = [];
   const text = (n) => n.textContent.replace(/\s+/g, ' ').trim();
@@ -21,11 +23,14 @@ function reviewBlocks(el) {
   const walk = (n) => {
     if (n.nodeType !== 1) return;
     const c = n.classList;
-    if (c.contains('sr-score')) out.push({ text: `Score: ${text(n)}`, style: 'score' });
+    if (c.contains('sr-snap')) {
+      const snap = n.dataset.open ? APP.script.openSnap : ((APP.script.nodes[+n.dataset.n] || {}).snaps || [])[+n.dataset.s];
+      if (snap) out.push({ style: 'board', snap });
+    } else if (c.contains('sr-score')) out.push({ text: `Score: ${text(n)}`, style: 'score' });
     else if (n.tagName === 'H4' || n.tagName === 'H3') out.push({ text: text(n), style: 'h' });
     else if (c.contains('sr-note')) out.push({ text: text(n), style: 'note' });
     else if (c.contains('sr-parts')) out.push({ text: text(n), style: 'parts' });
-    else if (![...n.childNodes].some(isBlock)) { if (text(n)) out.push({ text: text(n), style: 'p' }); }
+    else if (![...n.childNodes].some(isBlock)) { if (text(n)) out.push({ text: text(n), style: n.querySelector && n.querySelector('.sr-calc') ? 'calc' : 'p' }); }
     else { // mixed: runs of inline text are lines of their own, blocks are walked
       let run = '';
       const flush = () => { const t = run.replace(/\s+/g, ' ').trim(); if (t) out.push({ text: t, style: 'p' }); run = ''; };
@@ -67,10 +72,73 @@ function wrapText(text, font, size, width) {
   return lines;
 }
 
-// The PDF itself, as bytes: a title, a subtitle, then the blocks.
+// ---- a board, drawn -------------------------------------------------------------------------------
+// A snapshot (explain.js: captureBoard) as the board looks: the future on top; calls, strikes, puts and straddles
+// (P+S and B/W with a stock) a row per strike; the verticals between the strikes they span; the spread book under.
+// Each cell: the best bid / offer and their sizes; the user's own orders in green; the market asked for in red.
+// Returns {height, items}: text items {font, size, x, y (down from the top), text, color} and rectangles.
+function boardDrawing(snap, width) {
+  const items = [], N = snap.strikes.length;
+  const cellOf = (kind, idx, book) => snap.cells[`${kind}_${idx}_${book ? 1 : 0}`];
+  const pxTxt = (c) => c ? `${c.bid ? fmt(c.bid.px) : '-'} / ${c.ask ? fmt(c.ask.px) : '-'}` : '-';
+  const szTxt = (c) => c && (c.bid || c.ask) ? `x${c.bid ? c.bid.size : '-'} / x${c.ask ? c.ask.size : '-'}` : '';
+  const myTxt = (c) => c ? [c.myBid && `you bid ${fmt(c.myBid.px)} x${c.myBid.size}`, c.myAsk && `you offer ${fmt(c.myAsk.px)} x${c.myAsk.size}`].filter(Boolean).join(', ') : '';
+  const T = (x, y, size, text, font, color) => items.push({ t: 'text', x, y, size, text, font: font || 'F1', color: color || '0 g' });
+  const R = (x, y, w, h, color, lw) => items.push({ t: 'rect', x, y, w, h, color: color || '0.75 G', lw: lw || 0.4 });
+  const BLUE = '0 0 0.55 rg', GREEN = '0 0.45 0 rg', RED = '0.8 0 0 rg';
+  let y = 0;
+  T(0, y + 9, 9, snap.label, 'F2'); y += 14;
+  const fut = cellOf('stock', 0, false);
+  T(0, y + 8, 8, `${snap.future ? 'Future' : 'Stock'}  ${pxTxt(fut)}  ${szTxt(fut)}${myTxt(fut) ? '   ' + myTxt(fut) : ''}`, 'F1', BLUE); y += 13;
+  const cols = snap.future ? [['call', 'Calls', 0.34], ['strike', 'Strike', 0.1], ['put', 'Puts', 0.31], ['straddle', 'Straddles', 0.25]]
+    : [['ps', 'P+S', 0.21], ['call', 'Calls', 0.22], ['strike', 'Strike', 0.1], ['put', 'Puts', 0.22], ['bw', 'B/W', 0.25]];
+  let cx = 0;
+  const colX = {};
+  cols.forEach(([k, name, f]) => { colX[k] = { x: cx, w: f * width }; T(cx + 3, y + 8, 7.5, name, 'F2'); cx += f * width; });
+  y += 11;
+  const ROW = 24, VROW = 11;
+  for (let i = 0; i < N; i++) {
+    cols.forEach(([k]) => {
+      const { x, w } = colX[k];
+      R(x, y, w, ROW);
+      if (k === 'strike') { T(x + 4, y + 14, 9, String(snap.strikes[i]), 'F2'); return; }
+      const key = `${k}_${i}_0`, c = snap.cells[key];
+      if (snap.focus === key) R(x + 1, y + 1, w - 2, ROW - 2, '0.8 0 0 RG', 1.5);
+      T(x + 4, y + 10, 8.5, pxTxt(c), 'F1', c ? BLUE : '0.6 g');
+      const sub = [szTxt(c), myTxt(c)].filter(Boolean).join('   ');
+      if (sub) T(x + 4, y + 20, 6, sub, 'F1', myTxt(c) ? GREEN : '0.35 g');
+      if (snap.focus === key) T(x + w - 34, y + 10, 6.5, 'ASKED', 'F2', RED);
+    });
+    y += ROW;
+    if (i < N - 1) { // the verticals between this strike and the next
+      const vs = ['callSpread', 'putSpread'].map(k => ({ k, c: cellOf(k, i, false) })).filter(v => v.c);
+      if (vs.length) {
+        vs.forEach(({ k, c }) => {
+          const x = colX[k === 'callSpread' ? 'call' : 'put'].x;
+          const key = `${k}_${i}_0`, foc = snap.focus === key;
+          T(x + 10, y + 8, 6.5, `${c.desc}  ${pxTxt(c)}  ${szTxt(c)}${myTxt(c) ? '  ' + myTxt(c) : ''}${foc ? '  ASKED' : ''}`, 'F1', foc ? RED : myTxt(c) ? GREEN : BLUE);
+        });
+        y += VROW;
+      }
+    }
+  }
+  const book = Object.values(snap.cells).filter(c => c.book);
+  if (book.length) {
+    y += 4;
+    T(0, y + 8, 7.5, 'Spread book', 'F2'); y += 11;
+    book.forEach(c => {
+      const key = `${c.kind}_${c.idx}_1`, foc = snap.focus === key;
+      T(6, y + 8, 7, `${c.desc}  ${pxTxt(c)}  ${szTxt(c)}${myTxt(c) ? '  ' + myTxt(c) : ''}${foc ? '  ASKED' : ''}`, 'F1', foc ? RED : myTxt(c) ? GREEN : BLUE);
+      y += 10;
+    });
+  }
+  return { height: y + 8, items };
+}
+
+// The PDF itself, as bytes: a title, a subtitle, then the blocks (text, and boards drawn as on the screen).
 function buildPdf(title, subtitle, blocks) {
   const { w, h, margin } = PDF_PAGE, width = w - 2 * margin;
-  const STY = { title: ['F2', 18, 26], sub: ['F1', 10, 18], score: ['F2', 14, 22], h: ['F2', 12, 20], p: ['F1', 10, 14], note: ['F1', 10, 14], parts: ['F1', 10, 14] };
+  const STY = { title: ['F2', 18, 26], sub: ['F1', 10, 18], score: ['F2', 14, 22], h: ['F2', 12, 20], p: ['F1', 10, 14], calc: ['F1', 8.5, 11.5], note: ['F1', 10, 14], parts: ['F1', 10, 14] };
   const pages = [];
   let ops = [], y = h - margin;
   const newPage = () => { pages.push(ops); ops = []; y = h - margin; };
@@ -80,12 +148,22 @@ function buildPdf(title, subtitle, blocks) {
     wrapText(text, font, size, width - indent).forEach(l => {
       if (y - lead < margin) newPage();
       y -= lead;
-      ops.push({ font, size, x: margin + indent, y, bytes: pdfEscape(pdfBytes(l)) });
+      ops.push({ font, size, x: margin + indent, y, bytes: pdfEscape(pdfBytes(l)), color: style === 'calc' ? '0.3 g' : '0 g' });
     });
+  };
+  const board = (snap) => {
+    const d = boardDrawing(snap, width);
+    if (y - d.height - 6 < margin) newPage();
+    const top = y - 6;
+    d.items.forEach(it => {
+      if (it.t === 'text') ops.push({ font: it.font, size: it.size, x: margin + it.x, y: top - it.y, bytes: pdfEscape(pdfBytes(it.text)), color: it.color });
+      else ops.push({ raw: `${it.lw} w ${it.color} ${(margin + it.x).toFixed(1)} ${(top - it.y - it.h).toFixed(1)} ${it.w.toFixed(1)} ${it.h.toFixed(1)} re S 0.75 G` });
+    });
+    y = top - d.height;
   };
   put(title, 'title', 0);
   put(subtitle, 'sub', 0);
-  blocks.forEach(b => put(b.text, b.style, b.style === 'note' ? 14 : b.style === 'parts' ? 6 : 0));
+  blocks.forEach(b => b.style === 'board' ? board(b.snap) : put(b.text, b.style, b.style === 'note' ? 14 : b.style === 'parts' ? 6 : b.style === 'calc' ? 10 : 0));
   pages.push(ops);
 
   // objects: 1 catalog, 2 pages, 3-4 fonts, then a page and its content per page
@@ -98,7 +176,10 @@ function buildPdf(title, subtitle, blocks) {
   objs[4] = enc('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
   pages.forEach((p, i) => {
     const content = [];
-    p.forEach(o => { content.push(...enc(`BT /${o.font} ${o.size} Tf ${o.x} ${o.y.toFixed(1)} Td (`), ...o.bytes, ...enc(') Tj ET\n')); });
+    p.forEach(o => {
+      if (o.raw) { content.push(...enc(o.raw + '\n')); return; }
+      content.push(...enc(`BT ${o.color || '0 g'} /${o.font} ${o.size} Tf ${o.x.toFixed(1)} ${o.y.toFixed(1)} Td (`), ...o.bytes, ...enc(') Tj ET\n'));
+    });
     content.push(...enc(`BT /F1 8 Tf ${w - margin - 40} ${margin / 2} Td (${i + 1} / ${n}) Tj ET\n`));
     objs[pageIds[i]] = enc(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${pageIds[i] + 1} 0 R >>`);
     objs[pageIds[i] + 1] = enc(`<< /Length ${content.length} >>\nstream\n`).concat(content, enc('\nendstream'));

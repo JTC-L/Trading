@@ -72,7 +72,9 @@ section h2, aside h2 { margin: 0 0 6px 0; font-size: 0.85em; color: #444; }
 
 .cfg-toggles { display: flex; flex-wrap: wrap; gap: 10px 18px; }
 .cfg-toggle { font-size: 0.85em; display: flex; align-items: center; gap: 5px; }
-.cfg-toggle.cfg-off { opacity: 0.45; } /* not available in this mode (P+S and B/W with a future) */
+.cfg-toggle.cfg-off { opacity: 0.45; }
+.sr-snap { display: none; } /* drawn in the feedback PDF only (report.js) */
+.sr-calc { color: #555; font-size: 0.88em; } /* not available in this mode (P+S and B/W with a future) */
 .cfg-radiogroup { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 0.82em; }
 .cfg-label { color: #666; margin-right: 2px; }
 

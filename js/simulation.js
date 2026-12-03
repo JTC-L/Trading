@@ -617,7 +617,8 @@ function customerTrade(kind, idx, book, cell, side, qty) {
   if (fromUser > 0) addTrade(kind, idx, side === 'buy' ? 'sell' : 'buy', fromUser, px, REWARD_TRADE ? 'reward' : 'fill', { improved: !!lvl.userImp });
   countTrade(kind, idx);
   const desc = describeInstrument(kind, idx, book);
-  const suffix = fromUser > 0 ? (fromUser === q ? ' from you' : ` (${fromUser} from you)`) : '';
+  const tf = side === 'buy' ? 'from' : 'to'; // bought from you, sold to you
+  const suffix = fromUser > 0 ? (fromUser === q ? ` ${tf} you` : ` (${fromUser} ${tf} you)`) : '';
   logFlow(`Customer ${side === 'buy' ? 'bought' : 'sold'} ${q} ${desc} at ${fmt(px)}${suffix}`, fromUser > 0 ? 'red' : 'yellow', REWARD_TRADE);
   flashCell(kind, idx, book, 'red');
   const gone = lvl.size <= 0 && lvl.user <= 0;

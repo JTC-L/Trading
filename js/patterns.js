@@ -1,4 +1,4 @@
-// The building blocks a scripted step is made of (SIMULATION-REDESIGN.md section 7). So far:
+// The building blocks a scripted step is made of (README.md, "Simulation"). So far:
 //   standardPattern — ask for a market, judge it against the best one the screen allows, up to three tries,
 //                     trade with the user if they got there on the first or second, then have them hedge.
 //   mistakeFlow     — a market that can't be hedged at a profit gets traded; the user flattens with the
@@ -55,7 +55,7 @@ function scriptedSubmitMarket(kind, idx, book, bid, ask, bidSize, askSize) {
   bid = APP.util.rt(bid); ask = APP.util.rt(ask);
   if (bid < 0 && !canBeNegative(kind)) return { error: 'The bid can\'t be negative.' };
   if (ask <= bid) return { error: 'The offer must be above the bid.' };
-  const maxW = scriptedMaxWidth();
+  const maxW = Math.max(scriptedMaxWidth(), cell.rfqMaxW || 0); // (wider when the screen allows nothing tighter)
   if (Math.round((ask - bid) * 100) / 100 > maxW + 1e-9) return { error: `Too wide: at most ${fmt(maxW)} wide.` };
 
   const cap = storeCap(kind, book);
@@ -158,7 +158,7 @@ function noteRewardedImprovement(kind, idx, book, side) {
 // Everyone else's prices on every market (not the user's own orders), so they can be put back as they were.
 function snapshotBoard() {
   return allCells().map(({ kind, idx, cell, book }) => ({
-    kind, idx, book: !!book,
+    kind, idx, book: !!book, staleSince: cell.staleSince, // (a stale market put back is still stale)
     bids: cell.bids.filter(l => l.size > 0).map(l => Object.assign({}, l, { user: 0 })),
     asks: cell.asks.filter(l => l.size > 0).map(l => Object.assign({}, l, { user: 0 })),
   }));
@@ -174,6 +174,7 @@ function restoreBoard(snap) {
     const userBids = mine(cell.bids), userAsks = mine(cell.asks);
     cell.bids = s.bids.map(l => Object.assign({}, l));
     cell.asks = s.asks.map(l => Object.assign({}, l));
+    cell.staleSince = s.staleSince;
     const cap = storeCap(s.kind, s.book);
     userBids.forEach(l => insertLevel(cell, 'bid', l.px, l.user, 'user', cap));
     userAsks.forEach(l => insertLevel(cell, 'ask', l.px, l.user, 'user', cap));
@@ -207,13 +208,17 @@ async function mistakeFlow(node, opts, m, j, snap) {
   logCustomerAct(whoId, `${side === 'buy' ? 'bought' : 'sold'} ${lvl.user} ${node.desc} at ${fmt(lvl.px)} (your mistake)`, false);
 
   const before = positionVector(), ST = currentSpot(), pnlBefore = payoffAt(ST);
-  pickOffLevel(kind, idx, book, side, lvl.user);
+  rec.legsFrom = APP.position.legs.length; // (the trade's legs: the fill and everything done after it)
+  if (isEdgeMode()) customerTrade(kind, idx, book, cell, side, lvl.user); // (no order put back: nothing to flatten against)
+  else pickOffLevel(kind, idx, book, side, lvl.user);
   const verb = side === 'buy' ? 'bought' : 'sold';
+  snapNode(node, `${who} ${verb} ${rec.qty} at ${fmt(rec.px)} (your mistake)`, { kind, idx, book });
   const yours = side === 'buy' ? 'offer' : 'bid';
   await flattenAndGiveLoss(rec, before, pnlBefore, ST,
-    `${who} ${verb} <b>${rec.qty} ${node.desc}</b> from you at ${fmt(rec.px)} — that ${yours} ${isEdgeMode() && node.best.theo != null && node.best.how[side === 'buy' ? 'ask' : 'bid'] !== 'arb' ? `gave up too much edge (theo ${fmt4(node.best.theo)})` : "couldn't be hedged at a profit"}. Flatten your position (the payoff chart is hidden until you have).`,
-    'The markets are back as they were — make the market again (nobody will trade with you this time).');
-  restoreBoard(snap);
+    `${who} ${verb} <b>${rec.qty} ${node.desc}</b> ${verb === 'bought' ? 'from' : 'to'} you at ${fmt(rec.px)} — that ${yours} ${isEdgeMode() && node.best.theo != null && node.best.how[side === 'buy' ? 'ask' : 'bid'] !== 'arb' ? 'gave up too much edge' : "couldn't be hedged at a profit"}. Flatten your position (the payoff chart is hidden until you have).`,
+    isEdgeMode() ? 'Make the market again (nobody will trade with you this time).' : 'The markets are back as they were — make the market again (nobody will trade with you this time).',
+    isEdgeMode() ? node.best.theo : null);
+  if (!isEdgeMode()) restoreBoard(snap); // (edge mode: the markets you traded through stay as they are)
   return rec;
 }
 
@@ -232,33 +237,71 @@ function pickOffLevel(kind, idx, book, custSide, qty) {
   renderAll();
 }
 
-// The user flattens with the payoff chart hidden, then says exactly how much they lost per lot of the trade
-// (two goes; the answer is shown after). `after`: what to say once it's done. Fills in rec.flattened, loss,
-// answers, lossRight (1 or 2: which go it was right on; 0 if neither).
-async function flattenAndGiveLoss(rec, before, pnlBefore, ST, text, after) {
-  setChartHidden(true);
-  rec.flattened = await hedgeUntilFlat(before, text);
-  if (!rec.flattened) { setChartHidden(false); return; }
-  rec.loss = Math.round((pnlBefore - payoffAt(ST)) / (rec.qty * OPTION_MULTIPLIER) * 1e6) / 1e6;
+// The user flattens with the payoff chart hidden, then says exactly how much they made on the whole trade, in total
+// (answers of 2026-12-03: every leg, the fill and the hedges; points times lots, no multiplier). Two goes; the answer
+// is shown after. `after`: what to say once it's done. Fills in rec.flattened, made, loss (= -made), answers,
+// lossRight (1 or 2: which go it was right on; 0 if neither).
+// Edge mode (`theo` given: Ayham's "o45vso", 2026-12-02): no exact flatten. The user hedges as after any fill (delta
+// neutral, or legging into something low risk, which can be the better trade). What's left is valued as one package
+// at its theo (tradeMade). (Forcing a flatten kept him trading the same outright prices over and over.)
+async function flattenAndGiveLoss(rec, before, pnlBefore, ST, text, after, theo) {
+  const edge = isEdgeMode() && theo != null;
+  if (edge) {
+    const h = await hedgeEdge(before, rec.qty, text.replace(/Flatten your position[^.]*\./, 'Hedge it: get delta neutral (legging into something low risk is fine), then press Done.'), true);
+    rec.edgeHedge = h;
+    rec.flattened = h.flat || h.lowRisk || h.deltaNeutral;
+    if (!rec.flattened) return;
+  } else {
+    setChartHidden(true);
+    rec.flattened = await hedgeUntilFlat(before, text);
+    if (!rec.flattened) { setChartHidden(false); return; }
+  }
+  rec.made = Math.round(tradeMade(rec.legsFrom, before) * 1e4) / 1e4;
+  rec.loss = -rec.made;
   rec.answers = [];
   for (let k = 0; k < 2; k++) {
     const r = await ask({
-      text: k === 0 ? 'Flat. How much did you lose, in points per lot?' : 'Not quite. Try again: how much did you lose per lot?',
-      tone: k === 0 ? 'ask' : 'warn', input: { placeholder: 'e.g. 0.02' },
+      text: k === 0 ? `${edge ? 'Hedged' : 'Flat'}. How much did you make on the whole trade, in total (every leg, points times lots, no multiplier; negative if you lost)?${edge ? ' Value what you\'re left with at its theo.' : ''}`
+        : 'Not quite. Try again: how much did you make in total?',
+      tone: k === 0 ? 'ask' : 'warn', input: { placeholder: 'e.g. -2.50' },
       buttons: [{ label: 'Answer', value: 'ok', primary: true }],
     });
     const given = parseFloat(r.input);
     rec.answers.push(given);
-    if (Math.abs(Math.abs(given) - Math.abs(rec.loss)) < 5e-5) break;
+    if (madeRight(given, rec.made)) break;
   }
-  rec.lossRight = Math.abs(Math.abs(rec.answers[rec.answers.length - 1]) - Math.abs(rec.loss)) < 5e-5 ? rec.answers.length : 0;
-  const lossTxt = rec.loss >= 0 ? `lost ${fmt4(rec.loss)}` : `made ${fmt4(-rec.loss)}`;
+  rec.lossRight = madeRight(rec.answers[rec.answers.length - 1], rec.made) ? rec.answers.length : 0;
   setChartHidden(false);
   await ask({
-    text: `${rec.lossRight ? 'Right' : 'Not quite'}: you ${lossTxt} per lot. ${after || ''}`,
+    text: `${rec.lossRight ? 'Right' : 'Not quite'}: you ${rec.made >= 0 ? 'made' : 'lost'} ${fmt4(Math.abs(rec.made))} in total. ${after || ''}`,
     tone: rec.lossRight ? 'good' : 'bad', buttons: [{ label: 'Continue', value: 'ok', primary: true }],
   });
 }
+
+// What a trade made in total (answers of 2026-12-03), in points times lots (no multiplier): the cash on every leg since
+// `legsFrom` (the fill and the hedges), plus what's left (the position now less `before`) valued as one package at its
+// theo: the middle of what the screen implies for it as a whole (so a vertical you legged into is valued as the
+// vertical). Flat, that's just the trade's P&L.
+function tradeMade(legsFrom, before) {
+  const legs = APP.position.legs.slice(legsFrom || 0), M = OPTION_MULTIPLIER;
+  const cash = legs.reduce((t, l) => t - (l.type === 'stock' ? l.qty / M : l.qty) * l.entryPrice, 0);
+  return cash + residualTheo(legs, before);
+}
+// The theo of what a trade leaves, `legs` (in lots: no multiplier). Flat, it's just the strikes' constant.
+function residualTheo(legs, before) {
+  const M = OPTION_MULTIPLIER, now = positionVector(), v = now.map((x, i) => (x - before[i]) / M);
+  const rc = isFutureMode() ? 0 : APP.market.rc; // (a call is a put plus the delta-1, less the strike: replVector)
+  const c = legs.reduce((t, l) => t + (l.type === 'call' ? -l.qty * (l.strike - rc) : 0), 0);
+  const scale = Math.max(...v.map(Math.abs));
+  if (scale < 1e-9) return c; // flat: what's left is just the strikes (a conversion is worth its strike)
+  const q = screenQuotes(), t = { v: v.map(x => x / scale), c: c / scale };
+  const buy = cheapestPackage(t, q), sell = cheapestPackage({ v: t.v.map(x => -x), c: -t.c }, q);
+  if (buy && sell) return scale * (buy.cost - sell.cost) / 2; // (sell.cost is minus what selling it brings in)
+  // nothing prices it both ways: its fair value
+  return legs.reduce((t2, l) => t2 + (l.type === 'stock' ? l.qty / M * currentSpot() : l.qty * (l.type === 'call' ? fairCall(l.strike) : fairPut(l.strike))), 0);
+}
+// Right to the cent (a mid can land on a half tick: the nearest cent either way is fine).
+function madeRight(given, made) { return isFinite(given) && Math.abs(given - made) <= 0.0051 + 1e-9; }
 
 // Up to 4 decimals without trailing zeros past the cent: 0.01, 0.005, 0.0125.
 function fmt4(x) { const s = (Math.round(x * 1e4) / 1e4).toFixed(4); return s.replace(/(\.\d\d\d*?)0+$/, '$1'); }
@@ -277,15 +320,20 @@ async function standardPattern(opts) {
   let mayTrade = true; // after a mistake, the retry is without being traded with
 
   for (let attempt = 1; attempt <= 3; attempt++) {
+    uncrossForRequest(kind, idx, book); // templates.js: no stale market may leave it crossed
     // arbitrage mode: the best hedgeable market; edge mode (edge.js): theo and the edge the risk needs
     const best = isEdgeMode() ? Object.assign(edgeBestFor(kind, idx, book, size), { bidCap: Infinity, askCap: Infinity }) : bestFor(kind, idx, book);
+    cell.rfqMaxW = best.bid != null && best.ask != null ? Math.round((best.ask - best.bid) * 100) / 100 : null; // the best market always fits
     const snap = snapshotBoard();
-    if (attempt === 1) node.best = best;
-    if (!armRequest(kind, idx, book, size)) { // no room in the spread book for it: nobody asks after all
+    if (attempt === 1) { node.best = best; node.calc = explainBest(kind, idx, book, size, best); } // explain.js
+    // the board moved since the step chose it (stale markets corrected): nobody asks for what can't be priced
+    const unaskable = best.bid == null || best.ask == null || best.bid >= best.ask - 1e-9 || (best.bid < tickSize() - 1e-9 && !canBeNegative(kind));
+    if (unaskable || !armRequest(kind, idx, book, size)) { // (or no room in the spread book for it): nobody asks after all
       node.skipped = true;
       say(`No market needed in ${desc} after all.`, 'info');
       return node;
     }
+    snapNode(node, attempt === 1 ? `Make me a market in ${size} ${desc}` : !mayTrade ? `Make the market again (try ${attempt})` : `Can you tighten? (try ${attempt})`, { kind, idx, book });
     // the user can always say no and move on (answers of 2026-12-01): scored as wrong
     const passed = ask({ text: attempt === 1 ? `Make me a market in <b>${size} ${desc}</b> — the red box.`
       : !mayTrade ? `Make your market in <b>${size} ${desc}</b> again.`
@@ -302,6 +350,7 @@ async function standardPattern(opts) {
       say(`No market in ${desc}.`, 'info');
       return node;
     }
+    snapNode(node, `Your market: ${fmt(m.bid)} / ${fmt(m.ask)}`, { kind, idx, book });
     const j = isEdgeMode() ? judgeEdgeMarket(m, best) : judgeMarket(m, best);
     if (j.big) node.bigMistake = true; // gave up edge where there was an arbitrage
     const sizes = { bid: judgeSize(m.bidSize, size, best.bidCap), ask: judgeSize(m.askSize, size, best.askCap) };
@@ -314,13 +363,27 @@ async function standardPattern(opts) {
     }
     // a customer who isn't very price sensitive trades a market that's only a little wide, first time
     const cust = customerById(opts.customer);
-    if (j.verdict === 'wide' && attempt === 1 && cust && !cust.priceSensitive && mayTrade && opts.onPerfect !== 'none') {
+    // (arbitrage mode only: in edge mode the user is asked to tighten until they're right, answers of 2026-12-02)
+    if (!isEdgeMode() && j.verdict === 'wide' && attempt === 1 && cust && !cust.priceSensitive && mayTrade && opts.onPerfect !== 'none') {
       node.score = 0.5; // traded, but tighter was possible
       node.wideTraded = true;
       await rewardTrade(node, opts, m);
       return node;
     }
     if (j.verdict === 'wrong') {
+      if (!mayTrade) { // after a mistake the retry isn't traded with (Ayham's "o45vso", 2026-12-02: every try was)
+        clearUserLevels(cell);
+        if (attempt < 3) {
+          const r = await ask({ text: `That ${j.bid === 'wrong' ? 'bid' : 'offer'} still gives too much away. Nobody trades this time: try again.`, tone: 'warn', buttons: [{ label: 'Try again', value: 'ok', primary: true }, { label: 'No — move on', value: 'pass' }] });
+          if (r.value === 'pass') {
+            node.passed = true;
+            cell.rfqSide = null; cell.rfqVolume = null; syncCell(cell); APP.session.rfqActive = null; renderAll();
+            say(`No market in ${desc}.`, 'info');
+            return node;
+          }
+        }
+        continue;
+      }
       await mistakeFlow(node, opts, m, j, snap);
       clearUserLevels(cell);
       mayTrade = false;
@@ -369,16 +432,18 @@ async function rewardTrade(node, opts, m) {
   customerTrade(kind, idx, book, cell, custSide, qty);
   node.traded = { side: custSide, qty, px: lvl.px, customer: opts.customer };
   const verb = custSide === 'buy' ? 'bought' : 'sold';
+  snapNode(node, `The customer ${verb} ${qty} at ${fmt(lvl.px)}`, { kind, idx, book });
   logCustomerAct(opts.customer, `${verb} ${qty} ${node.desc} at ${fmt(lvl.px)}`);
   node.suddenMove = suddenMove(opts.customer, legs); // rarely, the hedge moves before you can react
   if (isEdgeMode()) { // delta neutral, or into something low risk (edge.js)
     node.edgeHedge = await hedgeEdge(before, qty,
-      `The customer ${verb} <b>${qty} ${node.desc}</b> from you at ${fmt(lvl.px)}.${node.suddenMove ? ` ${node.suddenMove}.` : ''} Hedge it: get delta neutral, or into something low risk — then press Done.`,
+      `The customer ${verb} <b>${qty} ${node.desc}</b> ${verb === 'bought' ? 'from' : 'to'} you at ${fmt(lvl.px)}.${node.suddenMove ? ` ${node.suddenMove}.` : ''} Hedge it: get delta neutral, or into something low risk — then press Done.`,
       how !== 'none', how === 'arb');
     node.hedged = node.edgeHedge.score > 0;
     noteOpenPosition(node, userSide, qty); // kept the vol? the next markets should deflect (edge.js)
   } else node.hedged = await hedgeUntilFlat(before,
-    `The customer ${verb} <b>${qty} ${node.desc}</b> from you at ${fmt(lvl.px)}.${node.suddenMove ? ` ${node.suddenMove}.` : ''} Hedge it: complete the other legs until you're flat.`);
+    `The customer ${verb} <b>${qty} ${node.desc}</b> ${verb === 'bought' ? 'from' : 'to'} you at ${fmt(lvl.px)}.${node.suddenMove ? ` ${node.suddenMove}.` : ''} Hedge it: complete the other legs until you're flat.`);
+  snapNode(node, 'After your hedge', { kind, idx, book });
   if (node.hedged) impactAfterHedge(opts.customer, APP.script.lastHedgeTakes || []);
   say(node.hedged ? `Hedged — that's locked in.` : `Left unhedged.`, node.hedged ? 'good' : 'bad');
 }
@@ -488,6 +553,7 @@ async function crossingPattern(opts) {
   const node = { step: APP.session.step, type: 'improve', x: Object.assign({ desc }, x), intended: opts.intended || null, rounds: [], score: 0, outcome: 'miss' };
   APP.script.nodes.push(node);
   postCustomerOrder(x);
+  snapNode(node, `A customer ${x.side === 'bid' ? 'bids' : 'offers'} ${fmt(x.px)} in ${x.size} ${desc}`, x);
   node.customer = opts.customer;
   logCustomerAct(opts.customer, `${x.side === 'bid' ? 'bid' : 'offered'} ${fmt(x.px)} in ${x.size} ${desc}`);
   const noteBand = () => { // the band the step had in mind, for the review
@@ -528,7 +594,7 @@ async function improveWindow(node, x, round, opts) {
   const desc = describeInstrument(x.kind, x.idx, x.book);
   const nothing = ask({
     text: `${round === 1 ? 'A customer' : 'The customer now'} ${x.side === 'bid' ? 'bids' : 'offers'} <b>${fmt(x.px)}</b> in ${x.size} ${desc}. Any markets you'd improve?`,
-    buttons: [{ label: 'Nothing to improve', value: 'nothing' }],
+    buttons: [{ label: 'No further improvements', value: 'nothing' }],
   }).then(() => ({ type: 'nothing' }));
   const others = [];
   for (;;) {
@@ -561,6 +627,7 @@ async function rewardImprovement(node, ev, band, opts) {
   const who = customerTaking(ev.kind, ev.idx, custSide);
   node.traded = { qty, px: ev.px, customer: who };
   logCustomerAct(who, `${custSide === 'buy' ? 'bought' : 'sold'} ${qty} ${ydesc} at ${fmt(ev.px)}`);
+  snapNode(node, `A customer ${custSide === 'buy' ? 'bought' : 'sold'} ${qty} ${ydesc} at ${fmt(ev.px)} ${custSide === 'buy' ? 'from' : 'to'} you`, ev); // explain.js
   if (band.edge) { // edge mode: trade the customer's order and be left with a vertical (edge.js)
     node.edgeHedge = await hedgeEdge(before, qty,
       `A customer ${ev.side === 'bid' ? 'sold you' : 'bought'} <b>${qty} ${ydesc}</b> ${ev.side === 'bid' ? '' : 'from you '}at ${fmt(ev.px)}. Now trade the customer's order to leave something low risk — then press Done.`, true);

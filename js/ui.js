@@ -35,7 +35,7 @@ function rfqFormHtml({ isIdb, kind, idx, book, rfqSide, fixedBid, fixedBidSize, 
     : `<input type="number" step="${step}" class="rfq-ask-px" placeholder="Ask" ${dis}>`;
   const volLabel = rfqSide === 'both' ? `Mkt for ${volume}` : rfqSide === 'bid' ? `Bid for ${volume}` : `Offer for ${volume}`;
   // the scripted engine's width cap depends only on the tick; the deprecated engine's on the instrument and size
-  const mw = kind != null ? (isScripted() ? scriptedMaxWidth() : maxUserWidth(kind, idx, volume)) : null;
+  const mw = kind != null ? (isScripted() ? Math.max(scriptedMaxWidth(), ((isIdb ? APP.idb.active : getCell(kind, idx, book)) || {}).rfqMaxW || 0) : maxUserWidth(kind, idx, volume)) : null;
   const maxW = mw != null ? `<small class="rfq-max">max ${mw >= 1 ? mw : fmt(mw)} wide</small>` : '';
   // scripted sessions let the user choose each side's size (it starts at what was asked for)
   const sizes = isScripted() && !isIdb
@@ -155,7 +155,7 @@ function cellHtml(kind, idx, book, cell) {
       <button class="dbtn mine" data-action="take" ${kb} data-side="buy" ${(takeFrozen || !al || al.size <= 0) ? 'disabled' : ''}>Mine</button>
     </div>
     ${qrow}
-    ${hasUserSize ? `<button data-action="pull" class="pullbtn" ${kb} ${takeFrozen ? 'disabled' : ''}>Pull</button>` : ''}`;
+    ${hasUserSize ? `<button data-action="pull" class="pullbtn" ${kb} ${takeFrozen ? 'disabled' : ''}>${pullLabel(cell)}</button>` : ''}`;
 }
 
 // Only a *new best price* rolls its side's levels (the new best pushes the rest back): bids roll down,
@@ -286,9 +286,9 @@ function buildSkeleton() {
   mainRow.innerHTML = main;
 
   const hdr = future
-    ? ['', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', '', 'Straddles']
-    : psBw ? ['P + S', '', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', '', 'B/W']
-      : ['', 'Calls', `Strikes <small class="mult">options ×${OPTION_MULTIPLIER}</small>`, 'Puts', ''];
+    ? ['', 'Calls', 'Strikes', 'Puts', '', 'Straddles']
+    : psBw ? ['P + S', '', 'Calls', 'Strikes', 'Puts', '', 'B/W']
+      : ['', 'Calls', 'Strikes', 'Puts', ''];
   colHeaders.innerHTML = hdr.map((h, i) => `<div style="grid-column:${i + 1}">${h}</div>`).join('');
 
   document.getElementById('spreadBookRow').innerHTML = `
@@ -460,7 +460,7 @@ function renderIDBPanel() {
       APP.idb._domStatus = active.status;
       if (active.status === 'awaiting_market') {
         box.innerHTML = `
-          <div class="idb-request">${active.scripted ? `Broker: "Where are you in the <b>${describeInstrument(active.kind, active.idx)}</b>, ${active.rfqVolume} up?"` : `RFQ from IDB: make a market in <b>${describeInstrument(active.kind, active.idx)}</b>`}</div>
+          <div class="idb-request">${active.scripted ? `Broker: "Where are you in the <b>${describeInstrument(active.kind, active.idx, active.book)}</b>, ${active.rfqVolume} up?"` : `RFQ from IDB: make a market in <b>${describeInstrument(active.kind, active.idx, active.book)}</b>`}</div>
           ${rfqFormHtml({
             isIdb: true, kind: active.kind, idx: active.idx, rfqSide: active.rfqSide,
             fixedBid: active.fixedBid, fixedBidSize: active.fixedBidSize,
@@ -470,7 +470,7 @@ function renderIDBPanel() {
           })}`;
       } else {
         box.innerHTML = `
-          <div class="idb-request">Quoted <b>${describeInstrument(active.kind, active.idx)}</b>: ${fmt(active.bid)} x${active.bidSize} - ${fmt(active.ask)} x${active.askSize}</div>
+          <div class="idb-request">Quoted <b>${describeInstrument(active.kind, active.idx, active.book)}</b>: ${fmt(active.bid)} x${active.bidSize} - ${fmt(active.ask)} x${active.askSize}</div>
           <div class="pending">awaiting customer decision…</div>`;
       }
     }
@@ -524,6 +524,14 @@ function closeTicket() {
   APP.ui.ticket = null;
   const t = document.getElementById('ticket');
   if (t) { t.classList.add('hidden'); t.innerHTML = ''; }
+}
+
+// The Pull button: "Pull" when your quote is what shows; "Pull markets (bid - offer)" when it's behind someone else's
+// better price (blank for a side you don't have), so you know what's still there (answers of 2026-12-02).
+function pullLabel(cell) {
+  const mb = cell.bids.find(l => l.user > 0), ma = cell.asks.find(l => l.user > 0);
+  const hidden = (mb && cell.bids[0] !== mb) || (ma && cell.asks[0] !== ma);
+  return hidden ? `Pull markets (${mb ? fmt(mb.px) : ''} - ${ma ? fmt(ma.px) : ''})` : 'Pull';
 }
 
 function ticketHtml(t) {

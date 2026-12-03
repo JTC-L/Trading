@@ -80,10 +80,30 @@ function optionSpot() { return currentSpot() + (isScripted() && !isFutureMode() 
 function mktR() { return isFutureMode() || isScripted() ? 0 : APP.CONST.R; }
 function mktQ() { return isFutureMode() || isScripted() ? 0 : APP.CONST.Q; }
 
+// With strikes close together in a scripted session, the verticals keep their start-of-session values (scenario.js:
+// recordVerticalFairs), so the options are built on them: the at-the-money call from the model, every other call from it
+// plus or minus the fixed verticals in between, the puts by parity. A move in vol or skew then moves every option the
+// same way and leaves the verticals where they were, and the board stays free of arbitrage between them.
+// The verticals are valued on the vol curve as it was at the start (frozen vol and skew, at today's price), so they
+// follow the future (delta and gamma) but not the story's vol and skew changes.
+function frozenCall(K) {
+  const f = APP.market.vertical0;
+  return BS.price(optionSpot(), K, APP.market.T, mktR(), mktQ(), Math.max(0.01, f.vol + f.skew * Math.log(currentSpot() / K)), 'call');
+}
+function anchoredCall(K) {
+  const an = isScripted() && APP.market.vertical0 && APP.market.anchor, s = APP.market.strikes;
+  if (!an || s.indexOf(K) < 0) return null;
+  const Ka = s[an.idx];
+  return BS.price(optionSpot(), Ka, APP.market.T, mktR(), mktQ(), volFor(Ka), 'call') + frozenCall(K) - frozenCall(Ka);
+}
 function fairCall(K) {
+  const a = anchoredCall(K);
+  if (a != null) return a;
   return BS.price(optionSpot(), K, APP.market.T, mktR(), mktQ(), volFor(K), 'call');
 }
 function fairPut(K) {
+  const a = anchoredCall(K);
+  if (a != null) return a - (optionSpot() - K); // parity (no discounting: checked when the anchor was set)
   return BS.price(optionSpot(), K, APP.market.T, mktR(), mktQ(), volFor(K), 'put');
 }
 // P+S and B/W are quoted the way a floor combo actually trades: relative to the strike, not as a

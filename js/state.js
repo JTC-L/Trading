@@ -45,7 +45,7 @@ APP.config = {
   tradesPerMinute: 1,     // 0.5 - 4.0, step 0.1 — how often live quotes/RFQs come up
   simLengthMin: 10,
   mode: 'steps',          // 'timed' (events arrive on a clock) | 'steps' (you press Next to walk through them)
-  steps: 40,              // 10 - 100 — how many steps a step-by-step session lasts
+  steps: 10,              // 5 - 100 — how many steps a step-by-step session lasts
   tick: 0.01,             // 0.01 | 0.05 | 0.10 — price increment; smaller ticks mean tighter markets
   showPosition: true,
   startWithPosition: false,

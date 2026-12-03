@@ -1,4 +1,4 @@
-// Edge mode (SIMULATION-REDESIGN.md section 5, "Edge mode: the rules"): a fill doesn't have to be hedgeable at a
+// Edge mode (README.md, "Simulation"): a fill doesn't have to be hedgeable at a
 // profit, it has to carry enough edge for its risk.
 //
 //   Theo: the mid of the tightest market the screen implies; for close-strike verticals, the start-of-day mid;
@@ -184,7 +184,10 @@ function lowRiskHedges(kind, idx, book, userSide, lots, quotes, lr, theoTrusted)
     if (!isLowRisk(risk) || !structureKnown(left, theoTrusted, quotes)) return; // nor its value
     const cross = userSide === 'ask' ? px - theoFor(q.kind, q.idx, q.book, quotes) : theoFor(q.kind, q.idx, q.book, quotes) - px;
     const f = isOutright(q.kind) ? LEGGED_STRUCTURE_FACTOR : 1;
-    out.push({ kind: q.kind, idx: q.idx, book: q.book, side: userSide === 'ask' ? 'buy' : 'sell', px, risk, need: f * lr.k * edgeForRisk(risk, lots) + Math.max(0, cross) });
+    // need: the best price's edge (the structure's doubled when legged through an option); needLo: the least that's
+    // still right (not doubled) (answers of 2026-12-02: 3c to cross + 1c for the vertical is the least, + 2c just right)
+    const se = lr.k * edgeForRisk(risk, lots);
+    out.push({ kind: q.kind, idx: q.idx, book: q.book, side: userSide === 'ask' ? 'buy' : 'sell', px, risk, left, need: f * se + Math.max(0, cross), needLo: se + Math.max(0, cross) });
   });
   return out.sort((a, b) => a.need - b.need);
 }
@@ -227,8 +230,8 @@ function theoCrossRoutes(kind, idx, book, userSide, lots, quotes, lr, theoTruste
       if (!isLowRisk(risk)) return;
       legs.push({ kind: 'stock', idx: 0, book: false, side: f > 0 ? 'buy' : 'sell', w: Math.abs(f), px: fpx });
     }
-    const req = (isOutright(q.kind) ? LEGGED_STRUCTURE_FACTOR : 1) * lr.k * edgeForRisk(risk, lots), gain = gainH - cost;
-    out.push({ legs, risk, req, gain, need: req - gain });
+    const se = lr.k * edgeForRisk(risk, lots), req = (isOutright(q.kind) ? LEGGED_STRUCTURE_FACTOR : 1) * se, reqLo = se, gain = gainH - cost;
+    out.push({ legs, risk, req, reqLo, gain, need: req - gain, left });
   });
   return out.sort((a, b) => a.need - b.need);
 }
@@ -252,7 +255,7 @@ function edgeBestFor(kind, idx, book, lots) {
   const arb = perfectMarket(kind, idx, book, quotes);
   // with a position open, the market's centre moves the protective way (deflection, below)
   const defl = isEdgeMode() ? expectedDeflection(kind, idx) : 0;
-  const R = { theo: theo + defl, theo0: theo, deflect: defl, req: {}, how: {}, hedges: {}, cross: {}, crossRoute: {}, arb, impliedBid: arb.implied.bid, impliedAsk: arb.implied.ask, lots, own, ownBench: ownE.scale.bench, lowRiskBench: lr && lr.bench };
+  const R = { kind, theo: theo + defl, theo0: theo, deflect: defl, req: {}, how: {}, hedges: {}, cross: {}, crossRoute: {}, arb, impliedBid: arb.implied.bid, impliedAsk: arb.implied.ask, lots, own, ownBench: ownE.scale.bench, lowRiskBench: lr && lr.bench };
   ['bid', 'ask'].forEach(side => {
     const hs = lowRiskHedges(kind, idx, book, side, lots, quotes, lr, theoTrusted);
     R.hedges[side] = hs;
@@ -261,6 +264,7 @@ function edgeBestFor(kind, idx, book, lots) {
     const arbHere = side === 'bid' ? arb.bid != null : arb.ask != null;
     const useHedge = hs.length && (hs[0].need < own || arbHere);
     R.req[side] = useHedge ? hs[0].need : own;
+    (R.reqLo = R.reqLo || {})[side] = useHedge ? hs[0].needLo : null; // the least edge that's still right (legged: not doubled)
     R.how[side] = useHedge ? 'lowRisk' : 'none';
   });
   const t = tickSize();
@@ -290,6 +294,11 @@ function edgeBestFor(kind, idx, book, lots) {
   // with no hedge but the delta (keeping the vol), an arbitrage is the better hedge whatever the price
   if (arb.bid != null && (R.how.bid === 'none' || arb.bid >= R.bid - 1e-9)) { R.bid = arb.bid; R.how.bid = 'arb'; }
   if (arb.ask != null && (R.how.ask === 'none' || arb.ask <= R.ask + 1e-9)) { R.ask = arb.ask; R.how.ask = 'arb'; }
+  // an arbitrage that would cross the other side's price gives way: that side goes back to the edge rule's
+  if (R.bid >= R.ask - 1e-9 && (R.how.bid === 'arb') !== (R.how.ask === 'arb')) {
+    const s = R.how.bid === 'arb' ? 'bid' : 'ask';
+    R[s] = R.edgeRule[s]; R.how[s] = R.edgeHow[s];
+  }
   // never inverted: if the rules cross, a tick either side of theo
   if (R.bid >= R.ask - 1e-9) {
     R.bid = Math.round(Math.floor(R.theo / t - 1e-6) * t * 100) / 100;
@@ -313,20 +322,20 @@ function judgeEdgeSide(side, px, B) {
 // gives 50%-150% of the structure's edge. {verdict, cross: route} or null.
 function crossRescue(side, px, B) {
   for (const r of (B.cross && B.cross[side]) || []) {
-    const e = judgeEdgeRule(side, px, crossView(side, B, r), crossRoutePrice(side, B.theo, r));
+    const e = judgeEdgeRule(side, px, crossView(side, B, r), crossRoutePrice(side, B.theo, r), APP.market.wideStrikes ? 'band' : structureShape(r.left));
     if (e.verdict === 'perfect') return { verdict: 'perfect', cross: r };
   }
   return null;
 }
 // The best market seen through a route: theo moved by what the hedge gives, the structure's edge required.
 function crossView(side, B, r) {
-  return Object.assign({}, B, { theo: side === 'bid' ? B.theo + r.gain : B.theo - r.gain, req: Object.assign({}, B.req, { [side]: r.req }) });
+  return Object.assign({}, B, { theo: side === 'bid' ? B.theo + r.gain : B.theo - r.gain, req: Object.assign({}, B.req, { [side]: r.req }), reqLo: Object.assign({}, B.reqLo, { [side]: r.reqLo != null ? r.reqLo : null }) });
 }
 
 function judgeEdgeSideRules(side, px, B) {
   if (B.how[side] === 'cross') {
     const r = B.crossRoute[side];
-    const e = judgeEdgeRule(side, px, crossView(side, B, r), B[side]);
+    const e = judgeEdgeRule(side, px, crossView(side, B, r), B[side], APP.market.wideStrikes ? 'band' : structureShape(r.left));
     return e.verdict === 'perfect' ? Object.assign(e, { cross: r }) : e;
   }
   if (B.how[side] === 'arb') {
@@ -336,18 +345,41 @@ function judgeEdgeSideRules(side, px, B) {
     const viaCross = B.edgeHow[side] === 'cross';
     const e = judgeEdgeRule(side, px, viaCross ? crossView(side, B, B.crossRoute[side]) : B, B.edgeRule[side]);
     if (viaCross && e.verdict === 'perfect') e.cross = B.crossRoute[side];
-    return e.verdict === 'wrong' ? { verdict: 'wrong', big: true } : e;
+    if (e.verdict === 'wrong') return { verdict: 'wrong', big: true };
+    // tighter than the best market (the arbitrage's) with at least the edge needed: right, never "too wide"
+    // ("pwergh", 2026-12-02: 2.38 / 2.46 called too wide against a best of 2.36 / 2.47)
+    return { verdict: 'perfect', cross: e.cross };
   }
   return judgeEdgeRule(side, px, B, side === 'bid' ? B.bid : B.ask);
 }
 
-// The edge rule on its own: right if the side gives 50%-150% of the required edge (or the best price's, if that's
-// outside the band).
-function judgeEdgeRule(side, px, B, best) {
+// What a side is priced into, for how tight it must be (answers of 2026-12-02): 'vertical' (legging into one, or quoting
+// one), 'fly' (likewise), or 'band' (an outright with no hedge, anything else, and everything when strikes are far
+// apart). `left`: the structure a hedge or route leaves, by the strikes it holds.
+function structureShape(left) {
+  const legs = (left || []).filter((w, d) => d > 0 && Math.abs(w) > 1e-9).length;
+  return legs === 2 ? 'vertical' : legs === 3 ? 'fly' : 'band';
+}
+function sideMode(B, side) {
+  if (APP.market.wideStrikes) return 'band';
+  const how = B.how[side] === 'arb' ? (B.edgeHow || B.how)[side] : B.how[side];
+  if (how === 'lowRisk') return structureShape(((B.hedges || {})[side] || [])[0] && B.hedges[side][0].left);
+  if (how === 'cross') return structureShape(((B.crossRoute || {})[side] || {}).left);
+  return isVerticalKind(B.kind) ? 'vertical' : B.kind === 'butterfly' ? 'fly' : 'band';
+}
+
+// The edge rule on its own. 'band' (an outright with no hedge; strikes far apart): right if it gives 50%-150% of the
+// edge needed. 'vertical': from the least edge needed to 2 ticks more (comparable verticals 2c wide: 1c, plus 0-2c
+// after legging in). 'fly': from the least edge needed to a tick more. Less than that is a mistake.
+function judgeEdgeRule(side, px, B, best, mode) {
   const t = tickSize();
+  mode = mode || sideMode(B, side);
   const edge = side === 'bid' ? B.theo - px : px - B.theo;
   const bestEdge = side === 'bid' ? B.theo - best : best - B.theo;
-  const lo = Math.min(EDGE_BAND[0] * B.req[side], bestEdge), hi = Math.max(EDGE_BAND[1] * B.req[side], bestEdge);
+  // (legged through an option, the least edge is the structure's own, not doubled: a tick or so tighter than the best)
+  const loEdge = B.reqLo && B.reqLo[side] != null ? Math.min(bestEdge, B.reqLo[side]) : bestEdge;
+  const lo = mode === 'band' ? Math.min(EDGE_BAND[0] * B.req[side], bestEdge) : loEdge;
+  const hi = mode === 'band' ? Math.max(EDGE_BAND[1] * B.req[side], bestEdge) : bestEdge + (mode === 'fly' ? 1 : 2) * t;
   if (edge < lo - 1e-9) return { verdict: 'wrong', big: edge < -1e-9 && !!(side === 'bid' ? B.arb.bid : B.arb.ask) };
   if (edge <= hi + 1e-9) return { verdict: 'perfect' };
   return { verdict: Math.abs(px - best) > VERY_WIDE_TICKS * t + 1e-9 + (hi - bestEdge) ? 'veryWide' : 'wide' };
@@ -571,7 +603,9 @@ function findEdgeCrossing(x0, size, ys) {
 
 async function realPricePattern(o) {
   const desc = describeInstrument(o.kind, o.idx, o.book), t = tickSize();
-  const e = edgePerLot(o.kind, o.idx, o.size) * Math.sqrt(t / 0.01);
+  // the option's edge as the screen prices it (ownEdgeFor), not the bare model: at the recap's 5c, a bid up to 3c under
+  // X gets an offer 1c above it ("pwergh", 2026-12-01: 2c under 7.24 got nothing on the bare model's 2c)
+  const e = ownEdgeFor(o.kind, o.idx, o.book, o.size).edge;
   const window = Math.max(t, floorTick(0.6 * e)), step = Math.max(t, ceilTick(0.2 * e));
   const shown = APP.util.rt(o.X + 3 * t);
   const node = { step: APP.session.step, type: 'realPrice', kind: o.kind, idx: o.idx, book: !!o.book, desc, X: o.X, shown, window, stepPx: step, score: 0, outcome: 'miss', best: o.best };
@@ -580,9 +614,10 @@ async function realPricePattern(o) {
   logCustomerAct(o.customer, `sold ${o.printSize} ${desc} at ${fmt(o.X)} elsewhere, then offered ${fmt(shown)}`);
   clearUserLevels(getCell(o.kind, o.idx, o.book)); // an old quote of yours there goes (as when you're asked again)
   postCustomerOrder({ kind: o.kind, idx: o.idx, book: o.book, side: 'ask', px: shown, size: o.size });
+  snapNode(node, `A customer sold ${o.printSize} at ${fmt(o.X)} elsewhere, now offers ${fmt(shown)}`, o);
   const nothing = ask({
     text: `A customer just sold ${o.printSize} ${desc} at ${fmt(o.X)} elsewhere, and now offers <b>${fmt(shown)}</b> in ${o.size}. Any markets you'd improve?`,
-    buttons: [{ label: 'Nothing to improve', value: 'nothing' }],
+    buttons: [{ label: 'No further improvements', value: 'nothing' }],
   }).then(() => ({ type: 'nothing' }));
   const cell = getCell(o.kind, o.idx, o.book);
   for (;;) {
@@ -590,6 +625,7 @@ async function realPricePattern(o) {
     if (ev.type === 'nothing') { say('No improvement made.', 'info'); return node; }
     if (!sameInstrument(ev, o) || ev.side !== 'bid') continue;
     node.bidAt = ev.px;
+    snapNode(node, `You bid ${fmt(ev.px)}`, o);
     if (ev.px >= o.X - 1e-9) { // their real offer: they sell at once
       const lvl = cell.bids.find(l => Math.abs(l.px - ev.px) < 1e-9);
       const qty = Math.min(lvl ? lvl.user : 0, o.size);

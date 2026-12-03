@@ -2,7 +2,7 @@
 // deprecated). A session is a ladder of steps; each step is an async script ("beats") that puts prices up,
 // asks the user things through the prompt bar, and waits for what they do on the board.
 //
-// Build plan (SIMULATION-REDESIGN.md section 12): the lifecycle, the step runner, the prompt bar and the
+// Build plan (README.md, "Simulation"): the lifecycle, the step runner, the prompt bar and the
 // user's own actions are here; the building blocks a step is made of are in patterns.js, and the ladder of
 // step templates in templates.js. requestStep / crossingStep below are what a step falls back to when no
 // template fits the board.
@@ -142,6 +142,7 @@ function startScriptedSession(seed) {
   recordOpeningTheos(); // edge.js: the start-of-day values
   recordOpeningShown(); // edge.js: which markets showed at the start (their mids are known)
   seedOpeningMispricing(); // scenario.js: sometimes, one opening market out of line
+  APP.script.openSnap = captureBoard('The opening board'); // explain.js: for the feedback report
   renderAll();
   const notes = [];
   if (isEdgeMode()) notes.push('edge mode: every fill needs enough edge for its risk');
@@ -245,6 +246,7 @@ async function runStep(n) {
       if (await idbCall()) await processPickoffs(); else if (n < totalSteps()) APP.script.idbSteps[ib] = n + 1;
     }
     noteBoardArb();       // edge.js: is there an arbitrage on the board now the step's work is done?
+    markStaleChances();   // templates.js: stale markets the user could now take at a profit
   } finally {
     if (token === APP.script.token) {
       APP.script.busy = false;
@@ -341,6 +343,7 @@ function scriptedTake(kind, idx, book, side, qty) {
   const allow = takeAllowed(); // off-script rules (offscript.js)
   if (allow.error) return { error: allow.error };
   const before = positionVector(), pnlBefore = payoffAt(currentSpot());
+  const afterStale = lvl.refresh ? staleTake(kind, idx, book, side) : () => null; // templates.js
   const q = Math.min(qty, lvl.size);
   const px = lvl.px;
   lvl.size -= q;
@@ -358,9 +361,10 @@ function scriptedTake(kind, idx, book, side, qty) {
     }
   }
   syncCell(cell);
+  const stale = afterStale();
   markActivity();
   renderAll();
-  const ev = { type: 'take', kind, idx, book: !!book, side, qty: q, px };
+  const ev = { type: 'take', kind, idx, book: !!book, side, qty: q, px, stale };
   emitUser(ev);
   if (allow.offScript) offScriptTake(ev, before, pnlBefore, lvl);
   return { ok: true, qty: q };

@@ -1,4 +1,4 @@
-// The end of a scripted session (SIMULATION-REDESIGN.md section 8): a quick quiz about the customers, then the
+// The end of a scripted session (README.md, "Simulation"): a quick quiz about the customers, then the
 // review — a percentage score and a summary per step: what was asked, the best decision, what the user did,
 // missed opportunities and anything wrong.
 //
@@ -19,6 +19,12 @@ const QUIZ_CHOICES = [
   { value: 'uninformed', label: 'Uninformed' },
 ];
 const MAX_QUIZ = 10;
+// The quiz's choices for this session: with a fixed underlying nobody is informed on delta, with a fixed vol nobody on
+// vol (answers of 2026-12-02), so those (and "both") aren't offered.
+function quizChoices() {
+  const m = APP.config.certaintyMode;
+  return QUIZ_CHOICES.filter(c => !(m === 'stock' && (c.value === 'delta' || c.value === 'both')) && !(m === 'vol' && (c.value === 'vol' || c.value === 'both')));
+}
 
 function quizActs() { return (APP.script.custActs || []).filter(a => a.quiz).slice(0, MAX_QUIZ); }
 
@@ -36,7 +42,7 @@ function showScriptedResults() {
       <table class="sr-quiz-table">
         <tr><th>Step</th><th>A customer…</th><th>Informed?</th><th>Customer</th></tr>
         ${acts.map((a, i) => `<tr><td>${a.step}</td><td>${a.text}</td>
-          <td><select data-act-type="${i}">${opts(QUIZ_CHOICES, true)}</select></td>
+          <td><select data-act-type="${i}">${opts(quizChoices(), true)}</select></td>
           <td><select data-act-group="${i}">${opts(letters.map(l => ({ value: l, label: l })))}</select></td></tr>`).join('')}
       </table>
       <button id="srQuizDone" class="start-btn">See the review</button>
@@ -71,7 +77,7 @@ function nodeParts(n) {
   if (n.skipped) return { parts, notes };
   const lossPart = (m, label) => {
     if (m.flattened === false) { parts.push({ label: `${label}: flatten`, score: 0 }); return; }
-    parts.push({ label: `${label}: the loss per lot (${fmt4(m.loss)})`, score: triesScore(m.lossRight) });
+    parts.push({ label: `${label}: what the whole trade made in total (${fmt4(m.made != null ? m.made : -m.loss)})`, score: triesScore(m.lossRight) });
   };
   if (n.type === 'request') {
     parts.push({ label: 'the market', score: n.score });
@@ -104,6 +110,8 @@ function nodeParts(n) {
     if (!n.mistakes.length) parts.push({ label: n.passed ? 'the broker\'s quote (you passed)' : 'the broker\'s quote', score: n.score });
     if (n.traded && !n.traded.mistake) parts.push({ label: 'hedging the fill', score: n.edgeHedge ? n.edgeHedge.score : (n.hedged ? 1 : 0) });
     n.mistakes.forEach(m => { parts.push({ label: 'the broker\'s quote', score: 0 }); lossPart(m, 'the broker\'s client traded it'); });
+  } else if (n.type === 'missedStale') {
+    notes.push('A missed opportunity: a stale market you didn\'t take.');
   } else if (n.type === 'missedBoardArb') {
     notes.push('A missed arbitrage: it was on the board and you didn\'t trade it.');
   } else if (n.type === 'openingArb') {
@@ -114,7 +122,8 @@ function nodeParts(n) {
     lossPart(n.mistakes[0], 'picked off');
   } else if (n.type === 'offScript') {
     // spotting an arbitrage is rewarded and failing to flatten is wrong; a take that just lost the spread is neither
-    if (n.score === 1) parts.push({ label: 'an arbitrage spotted off script', score: 1 });
+    if (n.stale && n.hedged !== false) parts.push({ label: 'picking off a stale market (the best one, on the step it went stale)', score: n.score });
+    else if (n.score === 1) parts.push({ label: 'an arbitrage spotted off script', score: 1 });
     else if (n.hedged === false) parts.push({ label: 'flattening an off-script trade', score: 0 });
   }
   return { parts, notes };
@@ -122,16 +131,21 @@ function nodeParts(n) {
 
 // ---- describing a decision ----------------------------------------------------------------------
 
+// What a trade made in total as words: "lost 9.50", or "made 3" (from the loss: minus what it made).
+const lostOrMade = (loss) => loss > 0 ? `lost ${fmt4(loss)}` : `made ${fmt4(-loss)}`;
+// The workings under a market (explain.js), shown smaller.
+const calcLines = (n) => (n.calc || []).map(l => `<span class="sr-calc">${l}</span>`);
+
 const VERDICT_TEXT = { perfect: 'the best market', wide: 'too wide', veryWide: 'very wide', wrong: 'one side couldn\'t be hedged at a profit' };
 
 function describeNode(n) {
   const best = (b) => b ? `${fmt(b.bid)} / ${fmt(b.ask)}` : '—';
   if (n.type === 'request') {
     const lines = [n.best.theo != null ? edgeBestText(n) // edge mode
-      : `You were asked for a market in <b>${n.size} ${n.desc}</b>. Best market: <b>${best(n.best)}</b> (one tick inside where the hedge stops paying: ${fmt4(n.best.impliedBid)} / ${fmt4(n.best.impliedAsk)}).`];
+      : `You were asked for a market in <b>${n.size} ${n.desc}</b>. Best market: <b>${best(n.best)}</b> (one tick inside where the hedge stops paying: ${fmt4(n.best.impliedBid)} / ${fmt4(n.best.impliedAsk)}).`].concat(calcLines(n));
     n.tries.forEach((t, i) => lines.push(`Try ${i + 1}: ${fmt(t.bid)} / ${fmt(t.ask)} — ${VERDICT_TEXT[t.judged.verdict]}.`));
     if (n.traded) lines.push(`The customer ${n.traded.side === 'buy' ? 'bought' : 'sold'} ${n.traded.qty} at ${fmt(n.traded.px)}${n.hedged ? ', and you hedged it' : ', and you didn\'t hedge it'}.`);
-    n.mistakes.forEach(m => lines.push(`${m.who} ${m.side === 'buy' ? 'bought' : 'sold'} ${m.qty} at ${fmt(m.px)}: you ${m.flattened === false ? 'didn\'t flatten' : `lost ${fmt4(m.loss)} a lot, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}`}.`));
+    n.mistakes.forEach(m => lines.push(`${m.who} ${m.side === 'buy' ? 'bought' : 'sold'} ${m.qty} at ${fmt(m.px)}: you ${m.flattened === false ? 'didn\'t flatten' : `${lostOrMade(m.loss)} in total, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}`}.`));
     return lines;
   }
   if (n.type === 'improve') {
@@ -154,12 +168,15 @@ function describeNode(n) {
   }
   if (n.type === 'idb') {
     const lines = [n.best.theo != null ? edgeBestText(n).replace('You were asked for a market', 'A broker called for a market')
-      : `A broker called for a market in <b>${n.size} ${n.desc}</b>. Best market: <b>${best(n.best)}</b> (one tick inside where the hedge stops paying: ${fmt4(n.best.impliedBid)} / ${fmt4(n.best.impliedAsk)}).`];
+      : `A broker called for a market in <b>${n.size} ${n.desc}</b>. Best market: <b>${best(n.best)}</b> (one tick inside where the hedge stops paying: ${fmt4(n.best.impliedBid)} / ${fmt4(n.best.impliedAsk)}).`].concat(calcLines(n));
     n.tries.forEach(t => lines.push(`You quoted ${fmt(t.bid)} / ${fmt(t.ask)} — ${VERDICT_TEXT[t.judged.verdict]}.`));
     if (n.traded) lines.push(`The broker's client ${n.traded.side === 'buy' ? 'bought' : 'sold'} ${n.traded.qty} at ${fmt(n.traded.px)}${n.traded.mistake ? ' (your mistake)' : n.hedged ? ', and you hedged it' : ', and you didn\'t hedge it'}.`);
     else lines.push('Nothing done.');
-    n.mistakes.forEach(m => lines.push(`You ${m.flattened === false ? 'didn\'t flatten' : `lost ${fmt4(m.loss)} a lot, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}`}.`));
+    n.mistakes.forEach(m => lines.push(`You ${m.flattened === false ? 'didn\'t flatten' : `${lostOrMade(m.loss)} in total, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}`}.`));
     return lines;
+  }
+  if (n.type === 'missedStale') {
+    return [`The ${n.desc} was stale: ${n.side === 'sell' ? 'bid' : 'offered'} at ${fmt(n.px)}, ${fmt4(n.edge)} a lot through fair. You didn't take it before it moved back.`];
   }
   if (n.type === 'missedBoardArb') {
     return [`An arbitrage was left on the board: ${n.legs.map(l => `${l.side === 'buy' ? 'buy' : 'sell'} ${l.w !== 1 ? `${+l.w.toFixed(2)} ` : ''}${l.desc} at ${fmt(l.px)}`).join(', ')}, for ${fmt4(n.profit)}. You didn't trade it.`];
@@ -171,10 +188,12 @@ function describeNode(n) {
   if (n.type === 'pickedOff') {
     const m = n.mistakes[0];
     return [`Your ${n.side === 'bid' ? 'bid' : 'offer'} of ${fmt(n.px)} in ${n.desc} was ${n.side === 'bid' ? 'above' : 'below'} what the other markets said it was worth (${fmt4(n.implied)}), and was picked off.`,
-      m.flattened === false ? 'You didn\'t flatten.' : `You lost ${fmt4(m.loss)} a lot, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}.`];
+      m.flattened === false ? 'You didn\'t flatten.' : `You ${lostOrMade(m.loss)} in total, and said ${(m.answers || []).map(a => fmt4(a)).join(', then ')}.`];
   }
   if (n.type === 'offScript') {
     if (n.hedged === false) return [`You ${n.side === 'buy' ? 'bought' : 'sold'} ${n.qty} ${n.desc} at ${fmt(n.px)} off script and didn't flatten.`];
+    const st = n.stale;
+    if (st) return [`You ${n.side === 'buy' ? 'bought' : 'sold'} ${n.qty} ${n.desc} at ${fmt(n.px)}: a stale market, ${fmt4(st.edge)} a lot through fair. ${st.isBest ? 'The best opportunity showing' : `Not the best opportunity: one showed ${fmt4(st.best)} a lot`}; ${st.sameStep ? 'taken on the step it went stale' : 'it had been stale since an earlier step'}.`];
     return [`You ${n.side === 'buy' ? 'bought' : 'sold'} ${n.qty} ${n.desc} at ${fmt(n.px)} off script and flattened ${n.pnl > 1e-6 ? `up ${fmt(n.pnl)}: an arbitrage` : `${n.pnl < -1e-6 ? `down ${fmt(-n.pnl)}` : 'for nothing'}: there was no arbitrage`}.`];
   }
   return [];
@@ -203,7 +222,7 @@ function edgeBestText(n) {
 
 const TEMPLATE_NAMES = {
   edgeAtm: 'An at-the-money option', edgeLarge: 'The same, in size', edgeRepeat: 'The same customer again (deflection)',
-  edgeRealPrice: 'The customer\'s real price', edgeCrossing: 'Legging into a vertical', edgeNoHedge: 'Nothing to hedge with', edgeWideVertical: 'A wider vertical',
+  edgeRealPrice: 'The customer\'s real price', edgeCrossing: 'Legging into a vertical', edgeNoHedge: 'Nothing to hedge with', edgeWideVertical: 'A spread-book structure',
   parity1: 'Parity, 1:1', parity2: 'Parity through the straddle, 2:1', box: 'A box', multiLeg: 'A structure through other legs',
   fly: 'A butterfly', request: 'A request',
 };
@@ -275,6 +294,7 @@ function renderScriptedReview(quiz) {
       + (c.spread > 0.5 ? ` Least aligned: the ${c.lo.n.desc} at step ${c.lo.n.step} (${pct(c.lo.ratio)} of what was expected) and the ${c.hi.n.desc} at step ${c.hi.n.step} (${pct(c.hi.ratio)}).` : '') + '</p>';
   }
   html += customersHtml(R.Q);
+  if (APP.script.openSnap) html += '<div class="sr-snap" data-open="1"></div>';
   const stepNums = Object.keys(R.steps).map(Number).sort((a, b) => a - b);
   if (!stepNums.length) html += '<p>No decisions came up.</p>';
   stepNums.forEach(sn => {
@@ -284,6 +304,7 @@ function renderScriptedReview(quiz) {
       html += `<div class="sr-node">${describeNode(n).map(l => `<div>${l}</div>`).join('')}`;
       if (parts.length) html += `<div class="sr-parts">${parts.map(p => `${markScore(p.score)} ${p.label}`).join(' &nbsp; ')}</div>`;
       notes.forEach(t => { html += `<div class="sr-note">${t}</div>`; });
+      (n.snaps || []).forEach((_, j) => { html += `<div class="sr-snap" data-n="${APP.script.nodes.indexOf(n)}" data-s="${j}"></div>`; }); // (the PDF draws these)
       html += '</div>';
     });
     html += '</div>';
